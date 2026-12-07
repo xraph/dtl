@@ -95,9 +95,13 @@ func fnAsDatetime(args []any) (any, error) {
 		return v, nil
 	case string:
 		// Try standard formats, plus custom format if provided
+		// Minutes without seconds is what an HTML datetime-local input sends,
+		// so it is the shape form values arrive in.
 		layouts := []string{
 			time.RFC3339,
 			"2006-01-02T15:04:05",
+			"2006-01-02T15:04Z07:00",
+			"2006-01-02T15:04",
 			"2006-01-02",
 		}
 		if len(args) > 1 {

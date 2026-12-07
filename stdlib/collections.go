@@ -17,9 +17,9 @@ func registerCollections(m map[string]*executor.BuiltinFunc) {
 	register(m, "reduce", 3, 3, fnReduce,
 		"reduce(arr, init, fn) -> any -- Folds the array into a single value, starting from init")
 	register(m, "sort", 1, 2, fnSort,
-		"sort(arr, dir?) -> array -- Sorts ascending, or descending when dir is 'desc'")
+		"sort(arr, dir?) -> array -- Sorts ascending, or descending when dir is 'desc'. Numbers numerically, strings byte by byte, datetimes in time order; nulls last")
 	register(m, "sort_by", 2, 3, fnSortBy,
-		"sort_by(arr, key, dir?) -> array -- Sorts objects by a key, descending when dir is 'desc'")
+		"sort_by(arr, key, dir?) -> array -- Sorts by a field name or by what a lambda returns for each element, descending when dir is 'desc'. Stable; nulls last")
 	register(m, "tail", 2, 2, fnTail,
 		"tail(arr, n) -> array -- Last n elements")
 	register(m, "head", 2, 2, fnHead,
@@ -158,23 +158,12 @@ func fnSort(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("sort: first argument must be an array")
 	}
-
-	desc := false
-	if len(args) > 1 {
-		dir := executor.ToString(args[1])
-		desc = dir == "desc"
-	}
+	desc := len(args) > 1 && executor.ToString(args[1]) == "desc"
 
 	sorted := make([]any, len(arr))
 	copy(sorted, arr)
-
 	sort.SliceStable(sorted, func(i, j int) bool {
-		a := executor.ToFloat(sorted[i])
-		b := executor.ToFloat(sorted[j])
-		if desc {
-			return a > b
-		}
-		return a < b
+		return sortsBefore(sorted[i], sorted[j], desc)
 	})
 	return sorted, nil
 }
@@ -184,27 +173,54 @@ func fnSortBy(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("sort_by: first argument must be an array")
 	}
-	key := executor.ToString(args[1])
-	desc := false
-	if len(args) > 2 {
-		dir := executor.ToString(args[2])
-		desc = dir == "desc"
+	desc := len(args) > 2 && executor.ToString(args[2]) == "desc"
+
+	// Work out every key up front: a lambda runs once per element rather than
+	// once per comparison, and its errors surface instead of being swallowed.
+	type keyed struct {
+		key  any
+		item any
+	}
+	rows := make([]keyed, len(arr))
+	for i, item := range arr {
+		key, err := sortKey(args[1], item)
+		if err != nil {
+			return nil, fmt.Errorf("sort_by: %w", err)
+		}
+		rows[i] = keyed{key: key, item: item}
 	}
 
-	sorted := make([]any, len(arr))
-	copy(sorted, arr)
-
-	sort.SliceStable(sorted, func(i, j int) bool {
-		ai := getField(sorted[i], key)
-		bi := getField(sorted[j], key)
-		a := executor.ToFloat(ai)
-		b := executor.ToFloat(bi)
-		if desc {
-			return a > b
-		}
-		return a < b
+	sort.SliceStable(rows, func(i, j int) bool {
+		return sortsBefore(rows[i].key, rows[j].key, desc)
 	})
+	sorted := make([]any, len(rows))
+	for i, r := range rows {
+		sorted[i] = r.item
+	}
 	return sorted, nil
+}
+
+// sortKey is what an element sorts by: the field the key names, or what the
+// key returns when it is a lambda.
+func sortKey(key, item any) (any, error) {
+	if name, ok := key.(string); ok {
+		return getField(item, name), nil
+	}
+	return executor.CallLambda(context.Background(), key, []any{item}, time.Time{}, 0)
+}
+
+// sortsBefore is the less function both sorts share. Direction flips the
+// order of values but not where nulls go: they stay last either way, so a
+// "latest first" list does not open with the rows that have no date.
+func sortsBefore(a, b any, desc bool) bool {
+	if a == nil || b == nil {
+		return b == nil && a != nil
+	}
+	c := executor.Order(a, b)
+	if desc {
+		return c > 0
+	}
+	return c < 0
 }
 
 func fnTail(args []any) (any, error) {
@@ -668,13 +684,19 @@ func fnIncludes(args []any) (any, error) {
 	if !ok {
 		return false, nil
 	}
-	target := fmt.Sprintf("%v", args[1])
-	for _, item := range arr {
-		if fmt.Sprintf("%v", item) == target {
-			return true, nil
+	return indexOfElement(arr, args[1]) >= 0, nil
+}
+
+// indexOfElement is the position of the first element equal to target, or -1.
+// Equality is by printed form, which is what includes has always used.
+func indexOfElement(arr []any, target any) int {
+	want := fmt.Sprintf("%v", target)
+	for i, item := range arr {
+		if fmt.Sprintf("%v", item) == want {
+			return i
 		}
 	}
-	return false, nil
+	return -1
 }
 
 func fnEvery(args []any) (any, error) {

@@ -852,3 +852,18 @@ func TestExecutor_UnmatchedNameStillReachesTheBuiltin(t *testing.T) {
 		t.Errorf("expected the builtin, got %#v", got)
 	}
 }
+
+// A lambda called by name can reach itself through the scope it was bound in.
+// The compiler refuses that, but the executor must still stop it rather than
+// recurse until the Go stack runs out.
+func TestCallLetLambda_selfRecursionHitsMaxDepth(t *testing.T) {
+	fn, errs := parser.Parse("fn f() -> int:\n  let loop = fn(n) => loop(n + 1)\n  return loop(0)\n")
+	if len(errs) > 0 {
+		t.Fatalf("parse errors: %v", errs)
+	}
+	ex := New(nil, nil, ExecConfig{Timeout: 5 * time.Second, MaxDepth: 50})
+	_, err := ex.Execute(context.Background(), &CompiledFunction{Name: "f", AST: fn}, nil)
+	if !errors.Is(err, ErrMaxDepth) {
+		t.Fatalf("err = %v, want ErrMaxDepth", err)
+	}
+}

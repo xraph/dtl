@@ -25,7 +25,7 @@ func registerText(m map[string]*executor.BuiltinFunc) {
 	register(m, "starts_with", 2, 2, fnStartsWith,
 		"starts_with(s, prefix) -> bool -- Whether s begins with prefix")
 	register(m, "contains", 2, 2, fnContains,
-		"contains(s, substr) -> bool -- Whether s contains substr")
+		"contains(s, substr) -> bool -- Whether s contains substr. With an array first, whether value is one of its elements, like includes")
 	register(m, "substr", 2, 3, fnSubstr,
 		"substr(s, start, length?) -> string -- Substring from start, measured in characters. Runs to the end when length is omitted")
 	register(m, "slugify", 1, 1, fnSlugify,
@@ -59,7 +59,7 @@ func registerText(m map[string]*executor.BuiltinFunc) {
 	register(m, "trim_chars", 2, 2, fnTrimChars,
 		"trim_chars(s, chars) -> string -- Removes any of the given characters from both ends")
 	register(m, "index_of", 2, 2, fnIndexOf,
-		"index_of(s, substr) -> int -- Character position of the first occurrence, or -1. Composes with substr")
+		"index_of(s, substr) -> int -- Character position of the first occurrence, or -1. Composes with substr. With an array first, the position of the first equal element")
 	register(m, "last_index_of", 2, 2, fnLastIndexOf,
 		"last_index_of(s, substr) -> int -- Character position of the last occurrence, or -1")
 	register(m, "count_occurrences", 2, 2, fnCountOccurrences,
@@ -142,6 +142,12 @@ func fnStartsWith(args []any) (any, error) {
 }
 
 func fnContains(args []any) (any, error) {
+	// contains(list, x) reads as membership, and that is how pack code used
+	// it. Stringifying the list made it a substring test over "[a b c]", so
+	// "", "b c" and any fragment of an element passed for a member.
+	if _, ok := args[0].([]any); ok {
+		return fnIncludes(args)
+	}
 	s := executor.ToString(args[0])
 	substr := executor.ToString(args[1])
 	return strings.Contains(s, substr), nil
@@ -348,6 +354,11 @@ func runeIndex(s string, byteOffset int) int64 {
 }
 
 func fnIndexOf(args []any) (any, error) {
+	// Same trap as contains: an array was stringified, so the answer was a
+	// character offset into "[a b c]" rather than an element position.
+	if arr, ok := args[0].([]any); ok {
+		return int64(indexOfElement(arr, args[1])), nil
+	}
 	s := executor.ToString(args[0])
 	return runeIndex(s, strings.Index(s, executor.ToString(args[1]))), nil
 }

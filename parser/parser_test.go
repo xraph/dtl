@@ -898,3 +898,34 @@ func TestParseUseStmt_SingleSegmentStillParses(t *testing.T) {
 		}
 	}
 }
+
+// Pack ids can be hyphenated (com.muono.work-control) and segments can be
+// reserved words (com.example.query). Before both were read as path, the
+// hyphen became a subtraction and `-control` an undefined variable, so a
+// hyphenated pack could not call its own functions.
+func TestParseUseStmt_HyphenAndKeywordSegments(t *testing.T) {
+	tests := []struct {
+		path string
+	}{
+		{"com.muono.work-control"},
+		{"com.muono.outage-work-control"},
+		{"com.example.query"},
+		{"com.muono.work-record"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			src := "fn f() -> string:\n  use " + tt.path + "\n  return \"ok\"\n"
+			fn, errs := Parse(src)
+			if len(errs) > 0 {
+				t.Fatalf("parse errors: %v", errs)
+			}
+			u, ok := fn.Body[0].(*ast.UseStmt)
+			if !ok {
+				t.Fatalf("expected UseStmt, got %T", fn.Body[0])
+			}
+			if u.Namespace != tt.path {
+				t.Errorf("namespace = %q, want %q", u.Namespace, tt.path)
+			}
+		})
+	}
+}

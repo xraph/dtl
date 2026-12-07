@@ -225,6 +225,13 @@ var keywords = map[string]TokenType{
 	"type":   TokenTypeKw,
 }
 
+// KeywordType reports the token type the lexer gives word when it is a
+// reserved word.
+func KeywordType(word string) (TokenType, bool) {
+	tt, ok := keywords[word]
+	return tt, ok
+}
+
 // LexError records a lexer error with source position.
 type LexError struct {
 	Pos     ast.Position
@@ -403,6 +410,19 @@ func (l *Lexer) scanString() {
 			l.addError("unterminated string literal")
 			return
 		}
+		// {4}, {2,} and {2,5} are regex quantifiers, not interpolations:
+		// interpolating a number literal would only strip its braces, and
+		// that silently broke every pattern written with one.
+		if ch == '{' {
+			if n := l.quantifierLen(); n > 0 {
+				for range n {
+					buf.WriteByte(l.peek())
+					l.advance()
+				}
+				continue
+			}
+		}
+
 		// Check for interpolation: {expr}
 		if ch == '{' {
 			hasInterp = true
@@ -471,6 +491,32 @@ func (l *Lexer) scanString() {
 		l.emitAt(TokenString, buf.String(), startPos)
 	}
 }
+
+// quantifierLen returns the length of a {n}, {n,} or {n,m} run starting at
+// the current '{', or 0 when the brace opens something else.
+func (l *Lexer) quantifierLen() int {
+	i := 1
+	digits := func() int {
+		start := i
+		for isDigit(l.peekAt(i)) {
+			i++
+		}
+		return i - start
+	}
+	if digits() == 0 {
+		return 0
+	}
+	if l.peekAt(i) == ',' {
+		i++
+		digits()
+	}
+	if l.peekAt(i) != '}' {
+		return 0
+	}
+	return i + 1
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 func (l *Lexer) scanInterpolation() {
 	depth := 1
