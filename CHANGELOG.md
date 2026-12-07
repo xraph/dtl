@@ -1,3 +1,13 @@
+## [1.5.8](https://github.com/xraph/dtl/compare/v1.5.7...v1.5.8) (2026-12-07)
+
+### Features
+
+* **stdlib:** add hash::sha384 ([5a86222](https://github.com/xraph/dtl/commit/5a8622237485ff2b6fad404304b55b1a8a16650a))
+
+### Bug Fixes
+
+* close the language traps the feature pack ports hit ([3cad460](https://github.com/xraph/dtl/commit/3cad4606dfd51a80ebde283223aee0b459724ecc))
+
 ## [1.5.7](https://github.com/xraph/dtl/compare/v1.5.6...v1.5.7) (2026-11-19)
 
 ### Bug Fixes
