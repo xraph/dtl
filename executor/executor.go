@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -761,6 +762,18 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 		return nil, nil
 	}
 
+	// A lambda bound with let (or passed in) is called by its local name, and
+	// a local binding is the innermost scope, so it shadows everything below.
+	// Only a lambda counts: `let count = 3` must not hide the builtin count.
+	if v, ok := ec.env.get(name); ok {
+		if lc, ok := v.(*lambdaClosure); ok {
+			// Called by name, a lambda can reach itself through the scope it
+			// was bound in, so the depth has to grow from the caller's or a
+			// self-recursive lambda would never hit MaxDepth.
+			return lc.call(ec.ctx, args, max(lc.depth, ec.depth))
+		}
+	}
+
 	// An explicitly imported name wins over an ambient builtin, the way an
 	// import shadows a global in any other language.
 	//
@@ -933,6 +946,11 @@ type lambdaClosure struct {
 // and stdlib passes them, but honouring a caller-supplied depth of 0 is what
 // let recursion through map and filter run unbounded.
 func (lc *lambdaClosure) Call(ctx context.Context, args []any, _ time.Time, _ int) (any, error) {
+	return lc.call(ctx, args, lc.depth)
+}
+
+// call runs the lambda one level below depth.
+func (lc *lambdaClosure) call(ctx context.Context, args []any, depth int) (any, error) {
 	// Reuse this closure's scope unless a call is already using it. Evaluation
 	// is single-threaded, so the only way to arrive here mid-call is a body
 	// that reaches its own closure again; that case falls back to a fresh
@@ -959,7 +977,7 @@ func (lc *lambdaClosure) Call(ctx context.Context, args []any, _ time.Time, _ in
 			childEnv.set(name, args[i])
 		}
 	}
-	ec := &evalCtx{ctx: lc.callContext(ctx), env: childEnv, depth: lc.depth + 1, start: lc.start, debug: lc.debug}
+	ec := &evalCtx{ctx: lc.callContext(ctx), env: childEnv, depth: depth + 1, start: lc.start, debug: lc.debug}
 	if err := ec.checkLimits(lc.executor); err != nil {
 		return nil, err
 	}
@@ -1423,6 +1441,13 @@ func equalValues(a, b any) bool {
 	if aNum && bNum {
 		return af == bf
 	}
+	// Two datetimes are the same instant whatever zone they carry; their
+	// printed forms differ, so the string fallback below would call them unequal.
+	if at, ok := a.(time.Time); ok {
+		if bt, ok := b.(time.Time); ok {
+			return at.Equal(bt)
+		}
+	}
 	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
 }
 
@@ -1466,7 +1491,74 @@ func compareValues(op string, left, right any) (bool, error) {
 		}
 	}
 
+	lt, lTime := left.(time.Time)
+	rt, rTime := right.(time.Time)
+	if lTime && rTime {
+		switch op {
+		case "<":
+			return lt.Before(rt), nil
+		case ">":
+			return lt.After(rt), nil
+		case "<=":
+			return !lt.After(rt), nil
+		case ">=":
+			return !lt.Before(rt), nil
+		case "==":
+			return lt.Equal(rt), nil
+		case "!=":
+			return !lt.Equal(rt), nil
+		}
+	}
+
 	return false, fmt.Errorf("cannot compare %T and %T with %s", left, right, op)
+}
+
+// Order ranks a against b for sorting: negative when a sorts first, positive
+// when b does, zero when neither does.
+//
+// Numbers (and booleans, as 0 and 1) compare numerically, strings byte by
+// byte, datetimes chronologically. Values of different kinds sort by kind in
+// that order, and anything else (arrays, objects) ties so a stable sort keeps
+// it where it was. null sorts after everything, so rows missing the key
+// collect at the end instead of posing as zero.
+func Order(a, b any) int {
+	ra, rb := orderRank(a), orderRank(b)
+	if ra != rb {
+		return ra - rb
+	}
+	switch ra {
+	case rankNumber:
+		return cmp.Compare(toFloat(a), toFloat(b))
+	case rankString:
+		return strings.Compare(a.(string), b.(string))
+	case rankTime:
+		return a.(time.Time).Compare(b.(time.Time))
+	default:
+		return 0
+	}
+}
+
+const (
+	rankNumber = iota
+	rankString
+	rankTime
+	rankOther
+	rankNull
+)
+
+func orderRank(v any) int {
+	switch v.(type) {
+	case nil:
+		return rankNull
+	case int64, int, float64, bool:
+		return rankNumber
+	case string:
+		return rankString
+	case time.Time:
+		return rankTime
+	default:
+		return rankOther
+	}
 }
 
 func asInt64(v any) (int64, bool) {

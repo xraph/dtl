@@ -27,6 +27,8 @@ import (
 func registerHash(m map[string]*executor.BuiltinFunc) {
 	register(m, "hash::sha256", 1, 1, fnSHA256,
 		"hash::sha256(s) -> string -- SHA-256 digest as lowercase hex")
+	register(m, "hash::sha384", 1, 1, fnSHA384,
+		"hash::sha384(s) -> string -- SHA-384 digest as lowercase hex")
 	register(m, "hash::sha512", 1, 1, fnSHA512,
 		"hash::sha512(s) -> string -- SHA-512 digest as lowercase hex")
 	register(m, "hash::sha1", 1, 1, fnSHA1,
@@ -39,6 +41,11 @@ func registerHash(m map[string]*executor.BuiltinFunc) {
 
 func fnSHA256(args []any) (any, error) {
 	sum := sha256.Sum256([]byte(executor.ToString(args[0])))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func fnSHA384(args []any) (any, error) {
+	sum := sha512.Sum384([]byte(executor.ToString(args[0])))
 	return hex.EncodeToString(sum[:]), nil
 }
 

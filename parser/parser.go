@@ -426,20 +426,29 @@ func (p *Parser) parseStmt() ast.StmtNode {
 
 func (p *Parser) parseUseStmt() *ast.UseStmt {
 	useTok := p.advance() // consume 'use'
-	nameTok := p.expect(lexer.TokenIdent)
-	namespace := nameTok.Val
+	namespace := p.useSegment()
 
-	// Pack ids are dotted — com.example.core.shifts — and '.' is not an
-	// identifier character, so the lexer hands us IDENT (DOT IDENT)*. Joining
-	// them here is what lets the executor build the app:<packID>::<name> key
-	// the function registry actually uses.
-	for p.current.Type == lexer.TokenDot {
-		p.advance() // consume '.'
-		part := p.expect(lexer.TokenIdent)
-		namespace = namespace + "." + part.Val
+	// Pack ids are dotted and may be hyphenated — com.muono.work-control — and
+	// neither '.' nor '-' is an identifier character, so the lexer hands us
+	// IDENT ((DOT | MINUS) IDENT)*. Joining them here is what lets the
+	// executor build the app:<packID>::<name> key the function registry
+	// actually uses. A use statement ends at its line, so reading '-' as part
+	// of the path takes nothing away: there is no expression for it to start.
+	for p.current.Type == lexer.TokenDot || p.current.Type == lexer.TokenMinus {
+		sep := p.advance().Val
+		namespace += sep + p.useSegment()
 	}
 
 	return &ast.UseStmt{Pos: useTok.Pos, Namespace: namespace}
+}
+
+// useSegment reads one segment of a use path. A keyword is a word like any
+// other there (com.example.query, work-record), so it is taken as written.
+func (p *Parser) useSegment() string {
+	if kw, ok := lexer.KeywordType(p.current.Val); ok && kw == p.current.Type {
+		return p.advance().Val
+	}
+	return p.expect(lexer.TokenIdent).Val
 }
 
 func (p *Parser) parseLetStmt() *ast.LetStmt {

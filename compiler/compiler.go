@@ -457,6 +457,9 @@ func (ctx *compileCtx) inferType(expr ast.ExprNode) string {
 	case *ast.InterpolatedStringExpr:
 		return "string"
 
+	case *ast.LambdaExpr:
+		return typeLambda
+
 	case *ast.IfExpr:
 		// Infer from the then branch
 		return ctx.inferType(e.Then)
@@ -518,7 +521,17 @@ var legacyBuiltinRedirect = map[string]string{
 	"agent_call":      "agent::call",
 }
 
+// typeLambda marks a variable known to hold a lambda, which makes its name
+// callable: `let f = fn(x) => x * 2; f(3)`.
+const typeLambda = "lambda"
+
 func (ctx *compileCtx) resolveFn(pos ast.Position, name string) {
+	// A local lambda shadows every function of the same name, as it does in
+	// the executor. It is a value, not a dependency, so nothing is recorded.
+	if ctx.scope.typeOf(name) == typeLambda {
+		return
+	}
+
 	if replacement, deprecated := legacyBuiltinRedirect[name]; deprecated {
 		ctx.addError(pos, "deprecated_builtin",
 			fmt.Sprintf("function %q has been removed; use %q instead", name, replacement))

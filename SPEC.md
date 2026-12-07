@@ -184,7 +184,21 @@ left operand becomes a predicate over one argument, so `filter(> 0)` means
 
 **Key selectors are not uniform.** `group_by`, `distinct_by`, `count_by`,
 `index_by`, `sum_by`, `avg_by`, `min_by` and `max_by` take a lambda;
-`sort_by` and `top_n` take a string field name.
+`top_n` takes a string field name; `sort_by` takes either.
+
+**Ordering.** `sort` and `sort_by` order numbers numerically, strings byte by
+byte (so ISO-8601 timestamps sort in time order) and datetimes
+chronologically. Both are stable, and `null` sorts last in either direction.
+The comparison operators `<`, `<=`, `>` and `>=` work on two numbers, two
+strings or two datetimes.
+
+**A lambda bound with `let` is callable by name:**
+
+```
+let double = fn(x) => x * 2
+double(3)                    -- 6
+values | map(double)
+```
 
 ```
 values | map(x => x * 2)              -- transform each element
@@ -193,6 +207,8 @@ values | filter(> 0)                  -- shorthand: implicit argument
 values | reduce(0, (acc, x) => acc + x)  -- fold
 values | sort()                        -- ascending
 values | sort("desc")                  -- descending
+rows | sort_by("start_at")             -- by a field
+rows | sort_by(r => r.rank, "desc")    -- by a computed key
 values | tail(10)                      -- last N elements
 values | head(5)                       -- first N elements
 values | unique()                      -- deduplicate
@@ -228,10 +244,15 @@ name | replace("old", "new")
 name | split(",")                      -- → string[]
 parts | join(", ")                     -- → string
 name | starts_with("pre")             -- → bool
-name | contains("sub")                -- → bool
+name | contains("sub")                -- → bool; on an array, membership
 name | substr(0, 5)                   -- first 5 chars
 "Hello {name}, temp is {temp | round(1)}"  -- string interpolation
+"^[0-9]{4}-[0-9]{2}$"                  -- {4}, {2,} and {2,5} stay literal
+"\{name}"                              -- an escaped brace stays literal
 ```
+
+`contains` and `index_of` given an array test its elements, the same as
+`includes`: `contains(["open", "closed"], "pen")` is false.
 
 ### 9. Date/Time Operations
 
@@ -429,7 +450,7 @@ Decoders report malformed input as an error rather than returning empty.
 
 ### `hash::`
 
-`hash::sha256` `hash::sha512` `hash::sha1` `hash::md5` `hash::crc32`
+`hash::sha256` `hash::sha384` `hash::sha512` `hash::sha1` `hash::md5` `hash::crc32`
 
 `hash::sha1`, `hash::md5` and `hash::crc32` are provided for interop with
 systems that already use them. They are **not suitable for security
@@ -452,6 +473,10 @@ Unit names are case-insensitive and accept singular or plural, so `"Days"`,
 `as_int` `as_float` `as_string` `as_bool` `as_datetime` (also spelled `to_int`,
 `to_float`, `to_bool`, `to_date`, `to_datetime`) `format_number`
 `format_currency` `format_percent`
+
+Without a format, `as_datetime` and the date functions read RFC 3339 with or
+without seconds (`2026-10-17T09:42`, what a `datetime-local` input sends), and
+a bare date.
 
 ### Identity
 
