@@ -137,7 +137,7 @@ func TestPathAndDeepMerge_RecursionDepthBounds(t *testing.T) {
 	}
 
 	// Build 80-deep nested object.
-	var deepObj map[string]any = map[string]any{"leaf": int64(1)}
+	deepObj := map[string]any{"leaf": int64(1)}
 	for range 80 {
 		deepObj = map[string]any{"a": deepObj}
 	}

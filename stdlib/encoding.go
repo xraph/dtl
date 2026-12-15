@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/xraph/dtl/executor"
 )
@@ -52,7 +53,8 @@ func fnBase64URLEncode(args []any) (any, error) {
 }
 
 func fnBase64URLDecode(args []any) (any, error) {
-	decoded, err := base64.URLEncoding.DecodeString(executor.ToString(args[0]))
+	raw := strings.TrimRight(executor.ToString(args[0]), "=")
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
 		return nil, fmt.Errorf("encoding::base64url_decode: %w", err)
 	}

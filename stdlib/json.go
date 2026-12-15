@@ -46,9 +46,10 @@ func checkJSONRawDepth(s string, maxDepth int) error {
 				escaped = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				escaped = true
-			} else if c == '"' {
+			case '"':
 				inStr = false
 			}
 			continue

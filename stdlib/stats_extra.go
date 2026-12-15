@@ -1,8 +1,6 @@
 package stdlib
 
 import (
-	"sort"
-
 	"github.com/xraph/dtl/executor"
 )
 
@@ -40,22 +38,26 @@ func fnMode(args []any) (any, error) {
 	for _, v := range arr {
 		k := setKey(v)
 		counts[k]++
-		values[k] = v
-	}
-
-	keys := make([]string, 0, len(counts))
-	for k := range counts {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	best, bestCount := keys[0], counts[keys[0]]
-	for _, k := range keys[1:] {
-		if counts[k] > bestCount {
-			best, bestCount = k, counts[k]
+		if _, exists := values[k]; !exists {
+			values[k] = v
 		}
 	}
-	return values[best], nil
+
+	var bestKey string
+	bestCount := -1
+	for k, c := range counts {
+		if c > bestCount {
+			bestKey, bestCount = k, c
+			continue
+		}
+		if c == bestCount {
+			cmp := executor.Order(values[k], values[bestKey])
+			if cmp < 0 || (cmp == 0 && k < bestKey) {
+				bestKey = k
+			}
+		}
+	}
+	return values[bestKey], nil
 }
 
 // fnQuantile takes a fraction, where the existing percentile takes 0-100. Both

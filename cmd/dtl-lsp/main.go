@@ -48,15 +48,16 @@ func main() {
 
 func (s *server) methods() map[string]langserver.Handler {
 	return map[string]langserver.Handler{
-		"initialize":              s.initialize,
-		"initialized":             noop,
-		"shutdown":                func(langserver.Session, json.RawMessage) (any, *langserver.RPCError) { return nil, nil },
-		"exit":                    noop,
-		"textDocument/didOpen":    s.didOpen,
-		"textDocument/didChange":  s.didChange,
-		"textDocument/didClose":   s.didClose,
-		"textDocument/completion": s.completion,
-		"textDocument/hover":      s.hover,
+		"initialize":                 s.initialize,
+		"initialized":                noop,
+		"shutdown":                   func(langserver.Session, json.RawMessage) (any, *langserver.RPCError) { return nil, nil },
+		"exit":                       noop,
+		"textDocument/didOpen":       s.didOpen,
+		"textDocument/didChange":     s.didChange,
+		"textDocument/didClose":      s.didClose,
+		"textDocument/completion":    s.completion,
+		"textDocument/hover":         s.hover,
+		"textDocument/signatureHelp": s.signatureHelp,
 	}
 }
 
@@ -74,6 +75,9 @@ func (s *server) initialize(_ langserver.Session, _ json.RawMessage) (any, *lang
 				"triggerCharacters": []string{".", ":"},
 			},
 			"hoverProvider": true,
+			"signatureHelpProvider": map[string]any{
+				"triggerCharacters": []string{"(", ","},
+			},
 		},
 		"serverInfo": map[string]any{"name": "dtl-lsp"},
 	}, nil
@@ -185,6 +189,34 @@ func (s *server) hover(_ langserver.Session, raw json.RawMessage) (any, *langser
 	}, nil
 }
 
+func (s *server) signatureHelp(_ langserver.Session, raw json.RawMessage) (any, *langserver.RPCError) {
+	text, pos, rpcErr := s.locate(raw)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	sh := lang.SignatureHelp(text, pos, s.langContext())
+	if sh == nil {
+		return nil, nil
+	}
+	params := make([]map[string]any, 0, len(sh.Parameters))
+	for _, p := range sh.Parameters {
+		params = append(params, map[string]any{"label": p})
+	}
+	sig := map[string]any{
+		"label":      sh.Label,
+		"parameters": params,
+	}
+	if sh.Doc != "" {
+		sig["documentation"] = sh.Doc
+	}
+	return map[string]any{
+		"signatures":      []any{sig},
+		"activeSignature": 0,
+		"activeParameter": sh.ActiveParameter,
+	}, nil
+}
+
 // locate resolves a position request to document text and a byte offset.
 //
 // This is where LSP's UTF-16 character index becomes a Go byte offset; getting
@@ -211,13 +243,52 @@ func (s *server) locate(raw json.RawMessage) (string, int, *langserver.RPCError)
 // platform to ask about datasets or workspace functions. An empty-ish context
 // still yields keywords, types and builtins, which is exactly the point.
 func (s *server) langContext() lang.Context {
+	builtins := s.reg.GetBuiltins()
 	names := s.reg.ListFunctionNames()
 	fns := make([]lang.Function, 0, len(names))
 	for _, n := range names {
 		params, _ := s.reg.ResolveFunction(n)
-		fns = append(fns, lang.Function{Name: n, Params: params, Builtin: true})
+		doc := ""
+		isBuiltin := false
+		if bf, ok := builtins[n]; ok {
+			isBuiltin = true
+			doc = bf.Doc
+		}
+		fns = append(fns, lang.Function{Name: n, Params: params, Builtin: isBuiltin, Doc: doc})
 	}
 	return lang.Context{Functions: fns}
+}
+
+// lineColByteOffset converts 1-based line and 1-based byte column within that
+// line into an absolute byte offset in text so lsp.PositionFromOffset can map
+// it accurately to UTF-16 code units.
+func lineColByteOffset(text string, line1, col1 int) int {
+	if line1 < 1 {
+		line1 = 1
+	}
+	if col1 < 1 {
+		col1 = 1
+	}
+	curLine := 1
+	lineStart := 0
+	for i := 0; i < len(text) && curLine < line1; i++ {
+		if text[i] == '\n' {
+			curLine++
+			lineStart = i + 1
+		}
+	}
+	lineEnd := len(text)
+	for i := lineStart; i < len(text); i++ {
+		if text[i] == '\n' {
+			lineEnd = i
+			break
+		}
+	}
+	offset := lineStart + (col1 - 1)
+	if offset > lineEnd {
+		offset = lineEnd
+	}
+	return offset
 }
 
 // publishDiagnostics compiles the document and pushes the result.
@@ -233,19 +304,13 @@ func (s *server) publishDiagnostics(uri, text string) {
 		if e.Code == "match_not_exhaustive" {
 			severity = 2 // warning
 		}
-		// LSP lines and characters are zero-based; the compiler counts from 1.
-		line := e.Line - 1
-		if line < 0 {
-			line = 0
-		}
-		col := e.Column - 1
-		if col < 0 {
-			col = 0
-		}
+		// Convert 1-based (line, byte-column) to UTF-16 LSP positions.
+		startOff := lineColByteOffset(text, e.Line, e.Column)
+		startPos := lsp.PositionFromOffset(text, startOff)
 		diags = append(diags, map[string]any{
 			"range": map[string]any{
-				"start": map[string]any{"line": line, "character": col},
-				"end":   map[string]any{"line": line, "character": col + 1},
+				"start": map[string]any{"line": startPos.Line, "character": startPos.Character},
+				"end":   map[string]any{"line": startPos.Line, "character": startPos.Character + 1},
 			},
 			"severity": severity,
 			"code":     e.Code,

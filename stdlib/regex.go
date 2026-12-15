@@ -72,15 +72,26 @@ var patternCache = &regexCache{
 // compile for more moving parts than this is worth.
 func compilePattern(pattern string) (*regexp.Regexp, error) {
 	patternCache.mu.Lock()
-	defer patternCache.mu.Unlock()
+	if el, ok := patternCache.entries[pattern]; ok {
+		patternCache.order.MoveToFront(el)
+		entry, _ := el.Value.(*cacheEntry)
+		patternCache.mu.Unlock()
+		return entry.re, entry.err
+	}
+	patternCache.mu.Unlock()
 
+	// Compile outside the global cache mutex so slow patterns do not block
+	// concurrent goroutines hitting cached expressions.
+	re, err := regexp.Compile(pattern)
+
+	patternCache.mu.Lock()
+	defer patternCache.mu.Unlock()
 	if el, ok := patternCache.entries[pattern]; ok {
 		patternCache.order.MoveToFront(el)
 		entry, _ := el.Value.(*cacheEntry)
 		return entry.re, entry.err
 	}
 
-	re, err := regexp.Compile(pattern)
 	el := patternCache.order.PushFront(&cacheEntry{pattern: pattern, re: re, err: err})
 	patternCache.entries[pattern] = el
 

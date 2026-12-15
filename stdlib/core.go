@@ -17,6 +17,8 @@ func registerCore(m map[string]*executor.BuiltinFunc) {
 		"type_of(x) -> string -- Type name: 'null', 'bool', 'int', 'float', 'string', 'array', 'object', or 'datetime'")
 	register(m, "is_null", 1, 1, fnIsNull,
 		"is_null(x) -> bool -- True when x is null")
+	register(m, "is_number", 1, 1, fnIsNumber,
+		"is_number(x) -> bool -- True when x is an int or non-NaN float")
 	register(m, "is_blank", 1, 1, fnIsBlank,
 		"is_blank(x) -> bool -- True when x is null, an empty or whitespace-only string, or an empty array or object")
 	register(m, "coalesce", 1, -1, fnCoalesce,
@@ -109,6 +111,17 @@ func fnTypeOf(args []any) (any, error) {
 
 func fnIsNull(args []any) (any, error) {
 	return args[0] == nil, nil
+}
+
+func fnIsNumber(args []any) (any, error) {
+	norm, ok := executor.NormalizeNumber(args[0])
+	if !ok {
+		return false, nil
+	}
+	if f, isFloat := norm.(float64); isFloat && math.IsNaN(f) {
+		return false, nil
+	}
+	return true, nil
 }
 
 // fnIsBlank reports whether the argument is "blank": nil, an empty/whitespace

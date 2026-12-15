@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,9 +86,17 @@ type Registry struct {
 
 	compiled map[string]*executor.CompiledFunction
 	mu       sync.RWMutex
+	loadMu   sync.Mutex
+	loading  map[string]*inFlightLoad
 	executor *executor.Executor
 	config   Config
 	loader   FunctionLoader // optional: loads functions from DB on cache miss
+}
+
+type inFlightLoad struct {
+	done chan struct{}
+	cf   *executor.CompiledFunction
+	ok   bool
 }
 
 // New creates a registry with stdlib loaded and ready for function registration.
@@ -116,17 +125,25 @@ func New(config Config) *Registry {
 
 // ResolveFunction checks if a function name is known (built-in or user-defined).
 func (r *Registry) ResolveFunction(name string) (int, bool) {
+	minA, _, ok := r.ResolveFunctionArity(name)
+	return minA, ok
+}
+
+// ResolveFunctionArity returns exact (minArgs, maxArgs, exists) bounds for
+// compile-time arity validation.
+func (r *Registry) ResolveFunctionArity(name string) (int, int, bool) {
 	// Check builtins — host registrations shadow the shared standard library.
 	if bf, ok := r.lookupBuiltin(name); ok {
-		return bf.MinArgs, true
+		return bf.MinArgs, bf.MaxArgs, true
 	}
 	// Check compiled user functions
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if cf, ok := r.compiled[name]; ok {
-		return len(cf.AST.Params), true
+		minA, maxA := compiler.ParamArity(cf.AST.Params)
+		return minA, maxA, true
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 // ListFunctionNames returns all known function names (built-in and user-defined).
@@ -168,19 +185,51 @@ func (r *Registry) GetCompiled(ctx context.Context, name string) (*executor.Comp
 		return cf, true
 	}
 
-	// Fall back to loader (e.g. database) if available
+	// Fall back to loader (e.g. database) if available, deduplicating
+	// concurrent misses for the same function name while preserving ctx.
 	if r.loader != nil {
-		source, err := r.loader(ctx, name)
+		r.loadMu.Lock()
+		r.mu.RLock()
+		cf, ok = r.compiled[name]
+		r.mu.RUnlock()
+		if ok {
+			r.loadMu.Unlock()
+			return cf, true
+		}
+		if r.loading == nil {
+			r.loading = make(map[string]*inFlightLoad)
+		}
+		if flight, inFlight := r.loading[name]; inFlight {
+			r.loadMu.Unlock()
+			<-flight.done
+			return flight.cf, flight.ok
+		}
+		flight := &inFlightLoad{done: make(chan struct{})}
+		r.loading[name] = flight
+		r.loadMu.Unlock()
+
+		defer func() {
+			r.loadMu.Lock()
+			delete(r.loading, name)
+			r.loadMu.Unlock()
+			close(flight.done)
+		}()
+
+		loadCtx := ctx
+		if loadCtx == nil {
+			loadCtx = context.Background()
+		}
+		source, err := r.loader(loadCtx, name)
 		if err != nil {
 			return nil, false
 		}
-		// Register it so future lookups hit the cache
-		if regErr := r.Register(name, source); regErr != nil {
+		if regErr := r.RegisterWithContext(loadCtx, name, source); regErr != nil {
 			return nil, false
 		}
 		r.mu.RLock()
 		cf, ok = r.compiled[name]
 		r.mu.RUnlock()
+		flight.cf, flight.ok = cf, ok
 		return cf, ok
 	}
 
@@ -190,23 +239,51 @@ func (r *Registry) GetCompiled(ctx context.Context, name string) (*executor.Comp
 // --- Registration ---
 
 // Register parses, compiles, and caches a function from its source.
-// Uses a loader-backed resolver when available so that cross-namespace
-// dependencies are correctly tracked even for functions not yet in cache.
 func (r *Registry) Register(fullName, source string) error {
+	return r.RegisterWithContext(context.Background(), fullName, source)
+}
+
+// RegisterWithContext parses, compiles, and caches a function from its source,
+// preserving ctx when resolving cross-function dependencies via the loader.
+func (r *Registry) RegisterWithContext(ctx context.Context, fullName, source string) error {
 	fnAST, parseErrs := parser.Parse(source)
 	if len(parseErrs) > 0 {
 		return fmt.Errorf("parse error: %s", parseErrs[0].Error())
 	}
 
-	// Use a resolver that falls back to the loader (DB) so dependencies
-	// on functions not yet in the in-memory cache are still discovered.
+	// In a multi-function file, select the function whose name matches fullName's
+	// entry name when present, regardless of declaration order.
+	shortName := fullName
+	if idx := strings.LastIndex(fullName, "::"); idx >= 0 {
+		shortName = fullName[idx+2:]
+	}
+	if len(fnAST.Helpers) > 0 && fnAST.Name != shortName {
+		for i, h := range fnAST.Helpers {
+			if h.Name == shortName {
+				others := make([]*ast.FnAST, 0, len(fnAST.Helpers))
+				others = append(others, fnAST.Helpers[:i]...)
+				others = append(others, fnAST.Helpers[i+1:]...)
+				prevPrimary := fnAST
+				prevPrimary.Helpers = nil
+				others = append(others, prevPrimary)
+				h.Helpers = others
+				h.TypeDefs = prevPrimary.TypeDefs
+				fnAST = h
+				break
+			}
+		}
+	}
+
 	var resolver compiler.FunctionResolver = r
 	if r.loader != nil {
-		resolver = &registerResolver{registry: r}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		resolver = &registerResolver{registry: r, ctx: ctx}
 	}
 
 	comp := compiler.New(resolver)
-	result := comp.Compile(fnAST)
+	result := comp.CompileWithName(fnAST, fullName)
 	if result.HasErrors() {
 		return fmt.Errorf("compile error: %s", result.Errors[0].Error())
 	}
@@ -229,30 +306,34 @@ func (r *Registry) Register(fullName, source string) error {
 // during registration/compilation to resolve functions in the database.
 type registerResolver struct {
 	registry *Registry
+	ctx      context.Context
 }
 
 func (rr *registerResolver) ResolveFunction(name string) (int, bool) {
-	// Check in-memory first (builtins + compiled)
-	if arity, ok := rr.registry.ResolveFunction(name); ok {
-		return arity, true
+	minA, _, ok := rr.ResolveFunctionArity(name)
+	return minA, ok
+}
+
+func (rr *registerResolver) ResolveFunctionArity(name string) (int, int, bool) {
+	if minA, maxA, ok := rr.registry.ResolveFunctionArity(name); ok {
+		return minA, maxA, true
 	}
-	// Fall back to loader — attempt to verify the function exists in DB.
-	// Use a background context since registration doesn't have request scope.
-	// This is best-effort: if the loader needs workspace context it may fail,
-	// in which case we simply report the function as unknown (same as before).
 	if rr.registry.loader != nil {
-		source, err := rr.registry.loader(context.Background(), name)
+		c := rr.ctx
+		if c == nil {
+			c = context.Background()
+		}
+		source, err := rr.registry.loader(c, name)
 		if err == nil && source != "" {
-			// Function exists in DB — parse to count params
 			fnAST, parseErrs := parser.Parse(source)
 			if len(parseErrs) == 0 && fnAST != nil {
-				return len(fnAST.Params), true
+				minA, maxA := compiler.ParamArity(fnAST.Params)
+				return minA, maxA, true
 			}
-			// Parseable but errors — still report as existing
-			return 0, true
+			return 0, -1, true
 		}
 	}
-	return 0, false
+	return 0, 0, false
 }
 
 // RegisterBuiltin adds a Go-implemented function, visible to this registry
@@ -378,6 +459,18 @@ func (d *dbBackedResolver) ResolveFunction(name string) (int, bool) {
 		return d.lookupFunc(name)
 	}
 	return 0, false
+}
+
+func (d *dbBackedResolver) ResolveFunctionArity(name string) (int, int, bool) {
+	if minA, maxA, ok := d.registry.ResolveFunctionArity(name); ok {
+		return minA, maxA, true
+	}
+	if d.lookupFunc != nil {
+		if arity, ok := d.lookupFunc(name); ok {
+			return arity, -1, true
+		}
+	}
+	return 0, 0, false
 }
 
 // Validate parses and compiles source, returning validation errors.

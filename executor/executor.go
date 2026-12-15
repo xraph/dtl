@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -195,64 +196,131 @@ func (ex *Executor) ExecuteWithDebug(ctx context.Context, fn *CompiledFunction, 
 // was going to allocate regardless. Owning the destination is what keeps the
 // executor's own per-call state off the heap: a sink pointing into evalCtx
 // would force evalCtx itself to escape, trading one allocation for another.
+func extractOwnNamespace(fullName string) string {
+	idx := strings.LastIndex(fullName, "::")
+	if idx <= 0 {
+		return ""
+	}
+	return strings.TrimPrefix(fullName[:idx], "app:")
+}
+
+func buildHelperMap(fn *CompiledFunction) map[string]*CompiledFunction {
+	if fn == nil || fn.AST == nil || len(fn.AST.Helpers) == 0 {
+		return nil
+	}
+	m := make(map[string]*CompiledFunction, len(fn.AST.Helpers))
+	ownNS := extractOwnNamespace(fn.Name)
+	for _, h := range fn.AST.Helpers {
+		hName := h.Name
+		if ownNS != "" {
+			hName = "app:" + ownNS + "::" + h.Name
+		}
+		m[h.Name] = &CompiledFunction{
+			Name:   hName,
+			AST:    h,
+			Source: fn.Source,
+		}
+	}
+	return m
+}
+
+var defaultEmptyGlobal = map[string]any{
+	"env":     map[string]any{},
+	"secrets": map[string]any{},
+}
+
 func (ex *Executor) ExecuteInto(ctx context.Context, fn *CompiledFunction, args map[string]any, logs *[]DebugEntry) (any, error) {
 	env := newEnv(nil)
 
-	ec := &evalCtx{
-		ctx:   ctx,
-		env:   env,
-		depth: 0,
-		start: time.Now(),
-		steps: &env.rootSteps,
-		debug: logs,
+	ec := evalCtx{
+		ctx:     ctx,
+		env:     env,
+		depth:   0,
+		start:   time.Now(),
+		steps:   &env.rootSteps,
+		debug:   logs,
+		helpers: buildHelperMap(fn),
+		ownNS:   extractOwnNamespace(fn.Name),
 	}
 
-	// Seed ambient global object so functions can read global.env / global.secrets
-	// without declaring `global` as an explicit parameter.
 	if gv, ok := args["global"]; ok {
 		env.set("global", gv)
-	} else {
-		env.set("global", map[string]any{
-			"env":     map[string]any{},
-			"secrets": map[string]any{},
-		})
 	}
 
-	// Bind parameters from args map, applying defaults and validating record types.
-	for _, param := range fn.AST.Params {
-		if val, ok := args[param.Name]; ok {
-			// Validate record-typed parameters at call boundary.
-			if len(param.Type.Fields) > 0 {
-				if err := validateRecordArg(param.Name, val, param.Type); err != nil {
-					return nil, err
-				}
-			}
-			env.set(param.Name, val)
-		} else if param.Default != nil {
-			// Defaults evaluate in the scope built so far, so an earlier
-			// parameter is visible to a later one's default.
-			defVal, err := ex.evalExpr(ec, param.Default)
-			if err != nil {
-				return nil, fmt.Errorf("evaluating default for %s: %w", param.Name, err)
-			}
-			env.set(param.Name, defVal)
-		} else {
-			// No arg provided and no default — bind to nil so the variable exists
-			env.set(param.Name, nil)
+	if err := ex.bindFunctionParams(&ec, fn.AST, nil, args, true); err != nil {
+		return nil, err
+	}
+
+	return ex.execBody(&ec, fn.AST.Body)
+}
+
+func (ex *Executor) bindFunctionParams(ec *evalCtx, fnAST *ast.FnAST, positional []any, named map[string]any, isNamed bool) error {
+	var typeDefs map[string]ast.TypeNode
+	if len(fnAST.TypeDefs) > 0 {
+		typeDefs = make(map[string]ast.TypeNode, len(fnAST.TypeDefs))
+		for _, td := range fnAST.TypeDefs {
+			typeDefs[td.Name] = td.Type
 		}
 	}
 
-	return ex.execBody(ec, fn.AST.Body)
+	for i, param := range fnAST.Params {
+		if param.Variadic {
+			var rest []any
+			if isNamed {
+				if raw, ok := named[param.Name]; ok && raw != nil {
+					if arr, ok := raw.([]any); ok {
+						rest = arr
+					} else {
+						rest = []any{raw}
+					}
+				} else {
+					rest = []any{}
+				}
+			} else if i < len(positional) {
+				rest = make([]any, len(positional)-i)
+				copy(rest, positional[i:])
+			} else {
+				rest = []any{}
+			}
+			ec.env.set(param.Name, rest)
+			break
+		}
+
+		var (
+			val      any
+			provided bool
+		)
+		if isNamed {
+			val, provided = named[param.Name]
+		} else if i < len(positional) {
+			val, provided = positional[i], true
+		}
+
+		if provided {
+			if err := validateParamType(param.Name, val, param.Type, typeDefs); err != nil {
+				return err
+			}
+			ec.env.set(param.Name, val)
+		} else if param.Default != nil {
+			defVal, err := ex.evalExpr(ec, param.Default)
+			if err != nil {
+				return fmt.Errorf("evaluating default for %s: %w", param.Name, err)
+			}
+			ec.env.set(param.Name, defVal)
+		} else {
+			ec.env.set(param.Name, nil)
+		}
+	}
+	return nil
 }
 
 // ExecuteExpr evaluates a standalone expression with the given variable bindings.
+// ExecuteExpr evaluates a standalone expression against vars without copying
+// the entire map into an intermediate scope on every row.
 func (ex *Executor) ExecuteExpr(ctx context.Context, expr ast.ExprNode, vars map[string]any) (any, error) {
-	env := newEnv(nil)
-	for k, v := range vars {
-		env.set(k, v)
-	}
-	ec := &evalCtx{ctx: ctx, env: env, depth: 0, start: time.Now(), steps: &env.rootSteps}
-	return ex.evalExpr(ec, expr)
+	var steps int64
+	ec := evalCtx{ctx: ctx, vars: vars, depth: 0, start: time.Now(), steps: &steps}
+	return ex.evalExpr(&ec, expr)
 }
 
 // --- Environment (lexical scope chain) ---
@@ -390,16 +458,43 @@ func (e *env) set(name string, val any) {
 // --- Evaluation context ---
 
 type evalCtx struct {
-	ctx   context.Context
-	env   *env
-	depth int
-	start time.Time
-	steps *int64
+	ctx     context.Context
+	env     *env
+	vars    map[string]any // read-only backing variables for ExecuteExpr
+	depth   int
+	start   time.Time
+	steps   *int64
+	helpers map[string]*CompiledFunction
+	ownNS   string
 
 	// debug points at the root execution's entry slice, shared by every nested
 	// scope. Nil when no sink was requested; the slice itself stays nil until a
 	// debug() or print() actually runs.
 	debug *[]DebugEntry
+}
+
+func (ec *evalCtx) lookupVar(name string) (any, bool) {
+	if ec.env != nil {
+		if val, ok := ec.env.get(name); ok {
+			return val, true
+		}
+	}
+	if ec.vars != nil {
+		if val, ok := ec.vars[name]; ok {
+			return val, true
+		}
+	}
+	if name == "global" {
+		return defaultEmptyGlobal, true
+	}
+	return nil, false
+}
+
+func (ec *evalCtx) ensureEnv() *env {
+	if ec.env == nil {
+		ec.env = newEnv(nil)
+	}
+	return ec.env
 }
 
 func (ec *evalCtx) checkLimits(ex *Executor) error {
@@ -432,46 +527,52 @@ func (ec *evalCtx) checkLimits(ex *Executor) error {
 func (ex *Executor) execBody(ec *evalCtx, stmts []ast.StmtNode) (any, error) {
 	var result any
 	for _, stmt := range stmts {
-		val, err := ex.execStmt(ec, stmt)
+		val, returned, err := ex.execStmt(ec, stmt)
 		if err != nil {
 			return nil, err
+		}
+		if returned {
+			return val, nil
 		}
 		result = val
 	}
 	return result, nil
 }
 
-func (ex *Executor) execStmt(ec *evalCtx, stmt ast.StmtNode) (any, error) {
+func (ex *Executor) execStmt(ec *evalCtx, stmt ast.StmtNode) (any, bool, error) {
 	if err := ec.checkLimits(ex); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	switch s := stmt.(type) {
 	case *ast.LetStmt:
 		val, err := ex.evalExpr(ec, s.Value)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		ec.env.set(s.Name, val)
-		return nil, nil
+		ec.ensureEnv().set(s.Name, val)
+		return nil, false, nil
 
 	case *ast.ReturnStmt:
-		return ex.evalExpr(ec, s.Value)
+		val, err := ex.evalExpr(ec, s.Value)
+		return val, true, err
 
 	case *ast.ExprStmt:
-		return ex.evalExpr(ec, s.Expr)
+		val, err := ex.evalExpr(ec, s.Expr)
+		return val, false, err
 
 	case *ast.UseStmt:
 		// Use statements register namespace shortcuts in the environment.
 		// The registry handles resolution; here we just store the alias.
-		uses, _ := ec.env.get("__uses__")
+		e := ec.ensureEnv()
+		uses, _ := e.get("__uses__")
 		usesSlice, _ := uses.([]any)
 		usesSlice = append(usesSlice, s.Namespace)
-		ec.env.set("__uses__", usesSlice)
-		return nil, nil
+		e.set("__uses__", usesSlice)
+		return nil, false, nil
 
 	default:
-		return nil, fmt.Errorf("unknown statement type: %T", stmt)
+		return nil, false, fmt.Errorf("unknown statement type: %T", stmt)
 	}
 }
 
@@ -509,6 +610,12 @@ func (ex *Executor) evalExpr(ec *evalCtx, expr ast.ExprNode) (any, error) {
 
 	case *ast.LambdaExpr:
 		return ex.evalLambda(ec, e)
+
+	case *ast.BlockExpr:
+		childEnv := newEnv(ec.env)
+		childEc := *ec
+		childEc.env = childEnv
+		return ex.execBody(&childEc, e.Stmts)
 
 	case *ast.ObjectExpr:
 		return ex.evalObject(ec, e)
@@ -549,7 +656,7 @@ func (ex *Executor) evalExpr(ec *evalCtx, expr ast.ExprNode) (any, error) {
 }
 
 func (ex *Executor) evalIdent(ec *evalCtx, e *ast.IdentExpr) (any, error) {
-	val, ok := ec.env.get(e.Name)
+	val, ok := ec.lookupVar(e.Name)
 	if !ok {
 		return nil, fmt.Errorf("undefined variable: %s", e.Name)
 	}
@@ -763,8 +870,29 @@ func (ex *Executor) evalPipe(ec *evalCtx, e *ast.PipeExpr) (any, error) {
 		return nil, err
 	}
 
-	// Evaluate additional args
-	args := make([]any, 0, 1+len(e.Args))
+	// Pipe into lambda expression: `x | (v => v * 10)` or `x | fn(v) => v + 3`
+	if e.Function == "" && len(e.Args) > 0 {
+		callee, err := ex.evalExpr(ec, e.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		lc, ok := callee.(*lambdaClosure)
+		if !ok {
+			return nil, fmt.Errorf("pipe target must be a function or lambda, got %T", callee)
+		}
+		var oneArg [1]any
+		oneArg[0] = input
+		return lc.call(ec.ctx, oneArg[:], max(lc.depth, ec.depth))
+	}
+
+	// Evaluate additional args using a stack buffer in the common case (<= 4 args)
+	var argBuf [4]any
+	var args []any
+	if 1+len(e.Args) <= len(argBuf) {
+		args = argBuf[:0]
+	} else {
+		args = make([]any, 0, 1+len(e.Args))
+	}
 	args = append(args, input) // pipe input is always the first argument
 	for _, argExpr := range e.Args {
 		val, err := ex.evalExpr(ec, argExpr)
@@ -774,16 +902,17 @@ func (ex *Executor) evalPipe(ec *evalCtx, e *ast.PipeExpr) (any, error) {
 		args = append(args, val)
 	}
 
-	// If function name is empty, e.Args[0] might be a lambda expression
-	if e.Function == "" && len(e.Args) > 0 {
-		return nil, fmt.Errorf("pipe without function name not supported")
-	}
-
 	return ex.callFunction(ec, e.Function, args)
 }
 
 func (ex *Executor) evalFnCall(ec *evalCtx, e *ast.FnCallExpr) (any, error) {
-	args := make([]any, 0, len(e.Args))
+	var argBuf [4]any
+	var args []any
+	if len(e.Args) <= len(argBuf) {
+		args = argBuf[:0]
+	} else {
+		args = make([]any, 0, len(e.Args))
+	}
 	for _, argExpr := range e.Args {
 		val, err := ex.evalExpr(ec, argExpr)
 		if err != nil {
@@ -820,12 +949,19 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 	// A lambda bound with let (or passed in) is called by its local name, and
 	// a local binding is the innermost scope, so it shadows everything below.
 	// Only a lambda counts: `let count = 3` must not hide the builtin count.
-	if v, ok := ec.env.get(name); ok {
+	if v, ok := ec.lookupVar(name); ok {
 		if lc, ok := v.(*lambdaClosure); ok {
 			// Called by name, a lambda can reach itself through the scope it
 			// was bound in, so the depth has to grow from the caller's or a
 			// self-recursive lambda would never hit MaxDepth.
 			return lc.call(ec.ctx, args, max(lc.depth, ec.depth))
+		}
+	}
+
+	// Private module helper declared in the same .dtl file
+	if ec.helpers != nil {
+		if helperFn, ok := ec.helpers[name]; ok {
+			return ex.callModuleHelper(ec, helperFn, args)
 		}
 	}
 
@@ -855,6 +991,20 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 	if ex.lookup != nil {
 		if fn, ok := ex.lookup.GetCompiled(ec.ctx, name); ok {
 			return ex.callUserFunction(ec, fn, args)
+		}
+	}
+
+	// Implicit own-pack namespace fallback (after builtins and bare lookup)
+	if ec.ownNS != "" && !strings.Contains(name, "::") {
+		for _, qualified := range []string{"app:" + ec.ownNS + "::" + name, ec.ownNS + "::" + name} {
+			if bf, ok := ex.lookupBuiltin(qualified); ok {
+				return invokeBuiltin(ec, qualified, bf, args)
+			}
+			if ex.lookup != nil {
+				if fn, ok := ex.lookup.GetCompiled(ec.ctx, qualified); ok {
+					return ex.callUserFunction(ec, fn, args)
+				}
+			}
 		}
 	}
 
@@ -892,6 +1042,9 @@ func normalizeArgs(args []any) {
 // ambient one; see the call site for why that matters. The bool reports
 // whether anything matched, so an unmatched name falls through untouched.
 func (ex *Executor) resolveViaUses(ec *evalCtx, name string, args []any) (any, error, bool) {
+	if ec.env == nil {
+		return nil, nil, false
+	}
 	uses, ok := ec.env.get("__uses__")
 	if !ok {
 		return nil, nil, false
@@ -918,18 +1071,47 @@ func (ex *Executor) resolveViaUses(ec *evalCtx, name string, args []any) (any, e
 	return nil, nil, false
 }
 
+func (ex *Executor) callModuleHelper(ec *evalCtx, fn *CompiledFunction, args []any) (any, error) {
+	childEc := &evalCtx{
+		ctx:     ec.ctx, // same module -> same principal/authority
+		env:     newEnv(nil),
+		depth:   ec.depth + 1,
+		start:   ec.start,
+		steps:   ec.steps,
+		debug:   ec.debug,
+		helpers: ec.helpers,
+		ownNS:   ec.ownNS,
+	}
+	if err := childEc.checkLimits(ex); err != nil {
+		return nil, err
+	}
+	if ec.env != nil {
+		if gv, ok := ec.env.get("global"); ok {
+			childEc.env.set("global", gv)
+		}
+	} else if gv, ok := ec.vars["global"]; ok {
+		childEc.env.set("global", gv)
+	}
+	if err := ex.bindFunctionParams(childEc, fn.AST, args, nil, false); err != nil {
+		return nil, err
+	}
+	return ex.execBody(childEc, fn.AST.Body)
+}
+
 func (ex *Executor) callUserFunction(ec *evalCtx, fn *CompiledFunction, args []any) (any, error) {
 	childEc := &evalCtx{
 		// Re-scope authority as execution crosses into a user function. The
 		// embedder decides what that means; with no interceptor installed this
 		// is inert. A host that groups functions into packages typically
 		// installs a guard here, confining each one's writes to its own grants.
-		ctx:   capability.Enter(ec.ctx, fn.Name),
-		env:   newEnv(nil), // user functions get a clean scope
-		depth: ec.depth + 1,
-		start: ec.start,
-		steps: ec.steps,
-		debug: ec.debug, // a callee's debug() output belongs to the same run
+		ctx:     capability.Enter(ec.ctx, fn.Name),
+		env:     newEnv(nil), // user functions get a clean scope
+		depth:   ec.depth + 1,
+		start:   ec.start,
+		steps:   ec.steps,
+		debug:   ec.debug, // a callee's debug() output belongs to the same run
+		helpers: buildHelperMap(fn),
+		ownNS:   extractOwnNamespace(fn.Name),
 	}
 
 	if err := childEc.checkLimits(ex); err != nil {
@@ -945,38 +1127,50 @@ func (ex *Executor) callUserFunction(ec *evalCtx, fn *CompiledFunction, args []a
 		}
 	}
 
-	// Bind positional args to parameters
-	for i, param := range fn.AST.Params {
-		if i < len(args) {
-			childEc.env.set(param.Name, args[i])
-		} else if param.Default != nil {
-			defVal, err := ex.evalExpr(childEc, param.Default)
-			if err != nil {
-				return nil, err
-			}
-			childEc.env.set(param.Name, defVal)
+	if ec.env != nil {
+		if gv, ok := ec.env.get("global"); ok {
+			childEc.env.set("global", gv)
 		}
+	} else if gv, ok := ec.vars["global"]; ok {
+		childEc.env.set("global", gv)
+	}
+	if err := ex.bindFunctionParams(childEc, fn.AST, args, nil, false); err != nil {
+		return nil, err
 	}
 
 	return ex.execBody(childEc, fn.AST.Body)
 }
 
 func (ex *Executor) evalLambda(ec *evalCtx, e *ast.LambdaExpr) (any, error) {
-	// Capture the current environment for closure
-	// snapshot, not the scope itself: if this lambda was created inside another
-	// lambda's body, ec.env is that lambda's per-iteration scratch and will be
-	// rebound on its next iteration. Taking a copy here is what makes scratch
-	// reuse safe, and it costs nothing outside that nested case.
+	// Snapshot captured scope so reusable loop scopes and caller-reused
+	// ExecuteExpr vars maps cannot mutate underneath a retained closure.
 	capturedEnv := ec.env.snapshot()
+	if len(ec.vars) > 0 {
+		base := newEnv(nil)
+		for k, v := range ec.vars {
+			base.set(k, v)
+		}
+		if capturedEnv == nil {
+			capturedEnv = base
+		} else {
+			root := capturedEnv
+			for root.parent != nil {
+				root = root.parent
+			}
+			root.parent = base
+		}
+	}
 	return &lambdaClosure{
 		params: e.Params, body: e.Body, env: capturedEnv, executor: ex,
 		// Captured here rather than passed to Call, because the public
 		// CallLambda entry point stdlib uses carries only a context.
-		debug: ec.debug,
-		depth: ec.depth,
-		start: ec.start,
-		steps: ec.steps,
-		ctx:   ec.ctx,
+		debug:   ec.debug,
+		depth:   ec.depth,
+		start:   ec.start,
+		steps:   ec.steps,
+		ctx:     ec.ctx,
+		helpers: ec.helpers,
+		ownNS:   ec.ownNS,
 	}, nil
 }
 
@@ -987,6 +1181,8 @@ type lambdaClosure struct {
 	env      *env
 	executor *Executor
 	debug    *[]DebugEntry
+	helpers  map[string]*CompiledFunction
+	ownNS    string
 
 	// depth, start, and steps are the execution limits in force where this
 	// lambda was written, carried on the closure because stdlib's higher-order
@@ -1043,7 +1239,16 @@ func (lc *lambdaClosure) call(ctx context.Context, args []any, depth int) (any, 
 			childEnv.set(name, args[i])
 		}
 	}
-	ec := &evalCtx{ctx: lc.callContext(ctx), env: childEnv, depth: depth + 1, start: lc.start, steps: lc.steps, debug: lc.debug}
+	ec := &evalCtx{
+		ctx:     lc.callContext(ctx),
+		env:     childEnv,
+		depth:   depth + 1,
+		start:   lc.start,
+		steps:   lc.steps,
+		debug:   lc.debug,
+		helpers: lc.helpers,
+		ownNS:   lc.ownNS,
+	}
 	if err := ec.checkLimits(lc.executor); err != nil {
 		return nil, err
 	}
@@ -1132,14 +1337,47 @@ func (ex *Executor) evalObject(ec *evalCtx, e *ast.ObjectExpr) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if field.Spread {
+			if val == nil {
+				continue
+			}
+			m, ok := val.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("cannot spread %T into object", val)
+			}
+			for k, v := range m {
+				obj[k] = v
+			}
+			continue
+		}
 		obj[field.Key] = val
 	}
 	return obj, nil
 }
 
+const maxArrayLiteralLen = 10_000_000
+
 func (ex *Executor) evalArray(ec *evalCtx, e *ast.ArrayExpr) (any, error) {
 	arr := make([]any, 0, len(e.Elements))
 	for _, elem := range e.Elements {
+		if sp, isSpread := elem.(*ast.SpreadExpr); isSpread {
+			val, err := ex.evalExpr(ec, sp.Value)
+			if err != nil {
+				return nil, err
+			}
+			if val == nil {
+				continue
+			}
+			items, ok := val.([]any)
+			if !ok {
+				return nil, fmt.Errorf("cannot spread %T into array", val)
+			}
+			if len(arr)+len(items) > maxArrayLiteralLen {
+				return nil, fmt.Errorf("array literal exceeds maximum %d elements", maxArrayLiteralLen)
+			}
+			arr = append(arr, items...)
+			continue
+		}
 		val, err := ex.evalExpr(ec, elem)
 		if err != nil {
 			return nil, err
@@ -1153,6 +1391,9 @@ func (ex *Executor) evalIndex(ec *evalCtx, e *ast.IndexExpr) (any, error) {
 	obj, err := ex.evalExpr(ec, e.Object)
 	if err != nil {
 		return nil, err
+	}
+	if obj == nil && e.Optional {
+		return nil, nil
 	}
 	idx, err := ex.evalExpr(ec, e.Index)
 	if err != nil {
@@ -1269,17 +1510,29 @@ func (ex *Executor) evalFor(ec *evalCtx, e *ast.ForExpr) (any, error) {
 	}
 
 	result := make([]any, 0, len(arr))
+	childEnv := newEnv(ec.env)
+	childEnv.reusable = true
+	childEc := evalCtx{
+		ctx:     ec.ctx,
+		env:     childEnv,
+		vars:    ec.vars,
+		depth:   ec.depth,
+		start:   ec.start,
+		steps:   ec.steps,
+		debug:   ec.debug,
+		helpers: ec.helpers,
+		ownNS:   ec.ownNS,
+	}
 	for i, item := range arr {
 		if err := ec.checkLimits(ex); err != nil {
 			return nil, err
 		}
-		childEnv := newEnv(ec.env)
+		childEnv.reset(ec.env)
 		childEnv.set(e.Variable, item)
 		if e.Index != "" {
 			childEnv.set(e.Index, int64(i))
 		}
-		childEc := &evalCtx{ctx: ec.ctx, env: childEnv, depth: ec.depth, start: ec.start, steps: ec.steps, debug: ec.debug}
-		val, err := ex.evalExpr(childEc, e.Body)
+		val, err := ex.evalExpr(&childEc, e.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -1325,9 +1578,32 @@ func (ex *Executor) evalIn(ec *evalCtx, e *ast.InExpr) (any, error) {
 
 // --- Record Validation ---
 
-// validateRecordArg checks that a value conforms to a record type definition.
+func validateParamType(path string, value any, tn ast.TypeNode, typeDefs map[string]ast.TypeNode) error {
+	resolved := resolveRecordType(tn, typeDefs)
+	if len(resolved.Fields) > 0 {
+		if resolved.IsArray {
+			return validateFieldTypeWithDefs(path, value, resolved, typeDefs)
+		}
+		return validateRecordArgWithDefs(path, value, resolved, typeDefs)
+	}
+	return nil
+}
+
+func resolveRecordType(tn ast.TypeNode, typeDefs map[string]ast.TypeNode) ast.TypeNode {
+	if len(tn.Fields) > 0 || typeDefs == nil {
+		return tn
+	}
+	if td, ok := typeDefs[tn.Name]; ok {
+		td.IsArray = td.IsArray || tn.IsArray
+		return td
+	}
+	return tn
+}
+
+// validateRecordArgWithDefs checks that a value conforms to a record type definition.
 // It validates field presence (required vs optional) and field types recursively.
-func validateRecordArg(path string, value any, tn ast.TypeNode) error {
+func validateRecordArgWithDefs(path string, value any, tn ast.TypeNode, typeDefs map[string]ast.TypeNode) error {
+	tn = resolveRecordType(tn, typeDefs)
 	if len(tn.Fields) == 0 {
 		return nil // not a record type, skip validation
 	}
@@ -1348,25 +1624,27 @@ func validateRecordArg(path string, value any, tn ast.TypeNode) error {
 			continue
 		}
 
-		if err := validateFieldType(fieldPath, val, field.Type); err != nil {
+		if err := validateFieldTypeWithDefs(fieldPath, val, field.Type, typeDefs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// validateFieldType checks a single value against its declared type.
-func validateFieldType(path string, val any, tn ast.TypeNode) error {
+// validateFieldTypeWithDefs checks a single value against its declared type.
+func validateFieldTypeWithDefs(path string, val any, tn ast.TypeNode, typeDefs map[string]ast.TypeNode) error {
+	tn = resolveRecordType(tn, typeDefs)
+
 	// Handle arrays: validate each element
 	if tn.IsArray {
 		arr, ok := val.([]any)
 		if !ok {
 			return fmt.Errorf("%s: expected an array, got %T", path, val)
 		}
-		elemType := ast.TypeNode{Name: tn.Name, Fields: tn.Fields} // same type without IsArray
+		elemType := ast.TypeNode{Name: tn.Name, Fields: tn.Fields}
 		for i, elem := range arr {
 			elemPath := fmt.Sprintf("%s[%d]", path, i)
-			if err := validateFieldType(elemPath, elem, elemType); err != nil {
+			if err := validateFieldTypeWithDefs(elemPath, elem, elemType, typeDefs); err != nil {
 				return err
 			}
 		}
@@ -1374,8 +1652,8 @@ func validateFieldType(path string, val any, tn ast.TypeNode) error {
 	}
 
 	// Nested record
-	if tn.Name == "record" && len(tn.Fields) > 0 {
-		return validateRecordArg(path, val, tn)
+	if len(tn.Fields) > 0 {
+		return validateRecordArgWithDefs(path, val, tn, typeDefs)
 	}
 
 	// Primitive type checks
@@ -1632,6 +1910,24 @@ func negateValue(v any) (any, error) {
 	}
 }
 
+// Equal reports whether two DTL runtime values are equal without stringifying
+// distinct types (`42 != "42"`, `true != "true"`) or losing int64 precision
+// above 2^53.
+func Equal(a, b any) bool {
+	return equalValues(a, b)
+}
+
+func intFloatEqual(i int64, f float64) bool {
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return false
+	}
+	// 2^63 is 9223372036854775808.0; any float >= 2^63 or < -2^63 is outside int64.
+	if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+		return false
+	}
+	return int64(f) == i
+}
+
 func equalValues(a, b any) bool {
 	if a == nil && b == nil {
 		return true
@@ -1639,20 +1935,136 @@ func equalValues(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	// Numeric comparison: promote to float if mixed
-	af, aNum := asNumeric(a)
-	bf, bNum := asNumeric(b)
-	if aNum && bNum {
-		return af == bf
+	if as, ok := a.(string); ok {
+		bs, bok := b.(string)
+		return bok && as == bs
 	}
-	// Two datetimes are the same instant whatever zone they carry; their
-	// printed forms differ, so the string fallback below would call them unequal.
-	if at, ok := a.(time.Time); ok {
-		if bt, ok := b.(time.Time); ok {
-			return at.Equal(bt)
+	if ab, ok := a.(bool); ok {
+		bb, bok := b.(bool)
+		return bok && ab == bb
+	}
+	an, aNum := NormalizeNumber(a)
+	bn, bNum := NormalizeNumber(b)
+	if aNum && bNum {
+		switch av := an.(type) {
+		case int64:
+			if bi, ok := bn.(int64); ok {
+				return av == bi
+			}
+			return intFloatEqual(av, bn.(float64))
+		case float64:
+			if bf, ok := bn.(float64); ok {
+				return av == bf
+			}
+			return intFloatEqual(bn.(int64), av)
 		}
 	}
-	return fmt.Sprintf("%v", a) == fmt.Sprintf("%v", b)
+	if aNum != bNum {
+		return false
+	}
+	if at, ok := a.(time.Time); ok {
+		bt, bok := b.(time.Time)
+		return bok && at.Equal(bt)
+	}
+	if aa, ok := a.([]any); ok {
+		ba, bok := b.([]any)
+		if !bok || len(aa) != len(ba) {
+			return false
+		}
+		for i := range aa {
+			if !equalValues(aa[i], ba[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if am, ok := a.(map[string]any); ok {
+		bm, bok := b.(map[string]any)
+		if !bok || len(am) != len(bm) {
+			return false
+		}
+		for k, av := range am {
+			bv, exists := bm[k]
+			if !exists || !equalValues(av, bv) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// CanonicalKey produces a type-tagged canonical string key consistent with
+// Equal (so int64(1) and float64(1.0) share a key while int64(1) and "1" do
+// not) without fmt.Sprintf reflection on primitives.
+func CanonicalKey(v any) string {
+	if v == nil {
+		return "0:"
+	}
+	if s, ok := v.(string); ok {
+		return "s:" + s
+	}
+	if b, ok := v.(bool); ok {
+		if b {
+			return "b:1"
+		}
+		return "b:0"
+	}
+	if norm, isNum := NormalizeNumber(v); isNum {
+		switch n := norm.(type) {
+		case int64:
+			return "n:" + strconv.FormatInt(n, 10)
+		case float64:
+			if !math.IsNaN(n) && !math.IsInf(n, 0) && math.Trunc(n) == n &&
+				n >= -9223372036854775808.0 && n < 9223372036854775808.0 {
+				return "n:" + strconv.FormatInt(int64(n), 10)
+			}
+			return "n:" + strconv.FormatFloat(n, 'g', -1, 64)
+		}
+	}
+	if t, ok := v.(time.Time); ok {
+		return "t:" + strconv.FormatInt(t.UTC().UnixNano(), 10)
+	}
+	if arr, ok := v.([]any); ok {
+		var sb strings.Builder
+		sb.WriteString("a:[")
+		for i, elem := range arr {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			key := CanonicalKey(elem)
+			sb.WriteString(strconv.Itoa(len(key)))
+			sb.WriteByte(':')
+			sb.WriteString(key)
+		}
+		sb.WriteByte(']')
+		return sb.String()
+	}
+	if m, ok := v.(map[string]any); ok {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sb strings.Builder
+		sb.WriteString("m:{")
+		for i, k := range keys {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(strconv.Itoa(len(k)))
+			sb.WriteByte(':')
+			sb.WriteString(k)
+			sb.WriteByte('=')
+			valKey := CanonicalKey(m[k])
+			sb.WriteString(strconv.Itoa(len(valKey)))
+			sb.WriteByte(':')
+			sb.WriteString(valKey)
+		}
+		sb.WriteByte('}')
+		return sb.String()
+	}
+	return fmt.Sprintf("?:%T:%v", v, v)
 }
 
 func compareValues(op string, left, right any) (bool, error) {

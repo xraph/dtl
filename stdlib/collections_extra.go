@@ -37,6 +37,8 @@ func registerCollectionsExtra(m map[string]*executor.BuiltinFunc) {
 		"slice(arr, start, end?) -> array -- Elements from start up to but excluding end. Negative indices count from the end")
 	register(m, "concat", 1, -1, fnConcat,
 		"concat(a, b, ...) -> array -- Concatenates arrays end to end")
+	register(m, "append", 2, -1, fnAppend,
+		"append(arr, item, ...) -> array -- Copy of arr with one or more items added at the end")
 	register(m, "intersection", 2, 2, fnIntersection,
 		"intersection(a, b) -> array -- Elements present in both, order following a, without duplicates")
 	register(m, "union", 2, 2, fnUnion,
@@ -54,7 +56,9 @@ func registerCollectionsExtra(m map[string]*executor.BuiltinFunc) {
 // callLambda invokes a DTL lambda, labelling failures with the calling builtin
 // so an error inside a callback points at the function the author called.
 func callLambda(fnName string, lambda any, arg any) (any, error) {
-	v, err := executor.CallLambda(context.Background(), lambda, []any{arg}, time.Time{}, 0)
+	var oneArg [1]any
+	oneArg[0] = arg
+	v, err := executor.CallLambda(context.Background(), lambda, oneArg[:], time.Time{}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", fnName, err)
 	}
@@ -191,18 +195,14 @@ func fnAvgBy(args []any) (any, error) {
 // fnMinBy and fnMaxBy return the element, not the projected value, which is
 // what makes them different from min(map(arr, fn)).
 func fnMinBy(args []any) (any, error) {
-	return extremeBy("min_by", args, func(candidate, best float64) bool {
-		return candidate < best
-	})
+	return extremeBy("min_by", args, true)
 }
 
 func fnMaxBy(args []any) (any, error) {
-	return extremeBy("max_by", args, func(candidate, best float64) bool {
-		return candidate > best
-	})
+	return extremeBy("max_by", args, false)
 }
 
-func extremeBy(fnName string, args []any, better func(candidate, best float64) bool) (any, error) {
+func extremeBy(fnName string, args []any, wantMin bool) (any, error) {
 	arr, err := arrayArg(fnName, args[0])
 	if err != nil {
 		return nil, err
@@ -212,15 +212,27 @@ func extremeBy(fnName string, args []any, better func(candidate, best float64) b
 	}
 
 	var bestItem any
-	var bestScore float64
-	for i, item := range arr {
+	var bestKey any
+	hasBest := false
+	for _, item := range arr {
 		val, err := callLambda(fnName, args[1], item)
 		if err != nil {
 			return nil, err
 		}
-		score := executor.ToFloat(val)
-		if i == 0 || better(score, bestScore) {
-			bestItem, bestScore = item, score
+		if val == nil && hasBest {
+			continue
+		}
+		if !hasBest {
+			bestItem, bestKey, hasBest = item, val, true
+			continue
+		}
+		if bestKey == nil && val != nil {
+			bestItem, bestKey = item, val
+			continue
+		}
+		cmp := executor.Order(val, bestKey)
+		if (wantMin && cmp < 0) || (!wantMin && cmp > 0) {
+			bestItem, bestKey = item, val
 		}
 	}
 	return bestItem, nil
@@ -296,10 +308,24 @@ func fnConcat(args []any) (any, error) {
 	return result, nil
 }
 
-// Set operations compare by the same string projection unique() uses, so they
-// agree with it about what counts as a duplicate.
+func fnAppend(args []any) (any, error) {
+	arr, err := arrayArg("append", args[0])
+	if err != nil {
+		return nil, err
+	}
+	extra := len(args) - 1
+	if len(arr)+extra > maxRange {
+		return nil, fmt.Errorf("append: result exceeds maximum %d elements", maxRange)
+	}
+	out := make([]any, 0, len(arr)+extra)
+	out = append(out, arr...)
+	out = append(out, args[1:]...)
+	return out, nil
+}
+
+// Set operations compare by canonical value identity, matching unique().
 func setKey(v any) string {
-	return fmt.Sprintf("%T:%v", v, v)
+	return executor.CanonicalKey(v)
 }
 
 func fnIntersection(args []any) (any, error) {

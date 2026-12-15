@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/xraph/dtl/ast"
@@ -18,6 +19,13 @@ type FunctionResolver interface {
 type FunctionLister interface {
 	FunctionResolver
 	ListFunctionNames() []string
+}
+
+// FunctionArityResolver optionally extends FunctionResolver with exact minimum
+// and maximum argument bounds (-1 for variadic).
+type FunctionArityResolver interface {
+	FunctionResolver
+	ResolveFunctionArity(name string) (minArgs, maxArgs int, exists bool)
 }
 
 // CompileError is a single validation error with source position.
@@ -54,8 +62,41 @@ func New(resolver FunctionResolver) *Compiler {
 	return &Compiler{resolver: resolver}
 }
 
+// OwnNamespace extracts the pack/module namespace from a qualified function name
+// such as "app:com.muono.workpack::fn" -> "com.muono.workpack" or "pkg::fn" -> "pkg".
+func OwnNamespace(fullName string) string {
+	idx := strings.LastIndex(fullName, "::")
+	if idx <= 0 {
+		return ""
+	}
+	ns := fullName[:idx]
+	ns = strings.TrimPrefix(ns, "app:")
+	return ns
+}
+
+// ParamArity returns the (minArgs, maxArgs) bounds for a parameter list.
+// maxArgs is -1 when the function accepts variadic arguments.
+func ParamArity(params []ast.ParamNode) (int, int) {
+	minArgs := 0
+	for _, p := range params {
+		if p.Variadic {
+			return minArgs, -1
+		}
+		if p.Default == nil {
+			minArgs++
+		}
+	}
+	return minArgs, len(params)
+}
+
 // Compile validates the AST and returns a compilation result.
 func (c *Compiler) Compile(fnAST *ast.FnAST) *CompileResult {
+	return c.CompileWithName(fnAST, fnAST.Name)
+}
+
+// CompileWithName validates the AST using fullName to infer the function's own
+// implicit pack namespace (e.g. "app:com.muono.workpack::caller").
+func (c *Compiler) CompileWithName(fnAST *ast.FnAST, fullName string) *CompileResult {
 	result := &CompileResult{AST: fnAST}
 
 	typeDefs := make(map[string]ast.TypeNode, len(fnAST.TypeDefs))
@@ -63,11 +104,34 @@ func (c *Compiler) Compile(fnAST *ast.FnAST) *CompileResult {
 		typeDefs[td.Name] = td.Type
 	}
 
+	ownNS := OwnNamespace(fullName)
+	helpers := make(map[string]*ast.FnAST, len(fnAST.Helpers))
+	for _, h := range fnAST.Helpers {
+		hCtx := &compileCtx{
+			result:   result,
+			resolver: c.resolver,
+			scope:    newScope(nil),
+			typeDefs: typeDefs,
+			helpers:  helpers,
+			ownNS:    ownNS,
+		}
+		hCtx.scope.defineTyped("global", "object")
+		for _, param := range h.Params {
+			hCtx.scope.defineTyped(param.Name, hCtx.normalizeParamType(param.Type))
+		}
+		for _, stmt := range h.Body {
+			hCtx.checkStmt(stmt)
+		}
+		helpers[h.Name] = h
+	}
+
 	ctx := &compileCtx{
 		result:   result,
 		resolver: c.resolver,
 		scope:    newScope(nil),
 		typeDefs: typeDefs,
+		helpers:  helpers,
+		ownNS:    ownNS,
 	}
 
 	// Ambient global object (global.env, global.secrets) is available in every
@@ -90,6 +154,30 @@ func (c *Compiler) Compile(fnAST *ast.FnAST) *CompileResult {
 	return result
 }
 
+// CompileStandaloneExpr validates a standalone expression where unbound
+// identifiers represent external row/variable inputs rather than errors,
+// returning those sorted free identifier names alongside dependencies and any
+// compile errors (such as unknown functions or wrong arity).
+func (c *Compiler) CompileStandaloneExpr(expr ast.ExprNode) ([]string, []string, []CompileError) {
+	result := &CompileResult{}
+	ctx := &compileCtx{
+		result:        result,
+		resolver:      c.resolver,
+		scope:         newScope(nil),
+		allowFreeVars: true,
+		freeVars:      make(map[string]bool),
+	}
+	ctx.scope.defineTyped("global", "object")
+	ctx.checkExpr(expr)
+
+	free := make([]string, 0, len(ctx.freeVars))
+	for name := range ctx.freeVars {
+		free = append(free, name)
+	}
+	sort.Strings(free)
+	return free, uniqueStrings(result.Dependencies), result.Errors
+}
+
 // --- Internal compilation context ---
 
 type compileCtx struct {
@@ -104,8 +192,12 @@ type compileCtx struct {
 	// Order matters and so does position: the executor builds its namespace
 	// list as statements execute, so a call placed above its `use` does not
 	// resolve there either.
-	uses  []string
-	depth int
+	uses          []string
+	helpers       map[string]*ast.FnAST
+	ownNS         string
+	allowFreeVars bool
+	freeVars      map[string]bool
+	depth         int
 }
 
 const maxASTDepth = 256
@@ -257,6 +349,10 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 			return
 		}
 		if !ctx.scope.isDefined(e.Name) {
+			if ctx.allowFreeVars {
+				ctx.freeVars[e.Name] = true
+				return
+			}
 			msg := fmt.Sprintf("variable %q is not defined", e.Name)
 			if suggestion := ctx.suggestVariable(e.Name); suggestion != "" {
 				msg += fmt.Sprintf(" — did you mean %q?", suggestion)
@@ -297,14 +393,14 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 	case *ast.PipeExpr:
 		ctx.checkExpr(e.Input)
 		if e.Function != "" {
-			ctx.resolveFn(e.Pos, e.Function)
+			ctx.resolveFn(e.Pos, e.Function, 1+len(e.Args))
 		}
 		for _, arg := range e.Args {
 			ctx.checkExpr(arg)
 		}
 
 	case *ast.FnCallExpr:
-		ctx.resolveFn(e.Pos, e.Name)
+		ctx.resolveFn(e.Pos, e.Name, len(e.Args))
 		for _, arg := range e.Args {
 			ctx.checkExpr(arg)
 		}
@@ -314,16 +410,17 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 		for _, param := range e.Params {
 			childScope.define(param)
 		}
-		childCtx := &compileCtx{
-			result: ctx.result, resolver: ctx.resolver, scope: childScope, typeDefs: ctx.typeDefs,
-			// The namespaces declared so far travel into the nested body.
-			// resolveFn has nothing else to resolve a bare cross-pack callee
-			// against, so dropping them rejects inside a lambda exactly what
-			// compiles one line higher up.
-			uses:  ctx.uses,
-			depth: ctx.depth,
-		}
+		childCtx := ctx.childWithScope(childScope)
 		childCtx.checkExpr(e.Body)
+
+	case *ast.BlockExpr:
+		childCtx := ctx.childWithScope(ctx.scope.child())
+		for _, stmt := range e.Stmts {
+			childCtx.checkStmt(stmt)
+		}
+
+	case *ast.SpreadExpr:
+		ctx.checkExpr(e.Value)
 
 	case *ast.ObjectExpr:
 		for _, field := range e.Fields {
@@ -373,15 +470,7 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 		if e.Index != "" {
 			childScope.define(e.Index)
 		}
-		childCtx := &compileCtx{
-			result: ctx.result, resolver: ctx.resolver, scope: childScope, typeDefs: ctx.typeDefs,
-			// The namespaces declared so far travel into the nested body.
-			// resolveFn has nothing else to resolve a bare cross-pack callee
-			// against, so dropping them rejects inside a lambda exactly what
-			// compiles one line higher up.
-			uses:  ctx.uses,
-			depth: ctx.depth,
-		}
+		childCtx := ctx.childWithScope(childScope)
 		childCtx.checkExpr(e.Body)
 
 	case *ast.RaiseExpr:
@@ -541,10 +630,69 @@ var legacyBuiltinRedirect = map[string]string{
 // callable: `let f = fn(x) => x * 2; f(3)`.
 const typeLambda = "lambda"
 
-func (ctx *compileCtx) resolveFn(pos ast.Position, name string) {
+func (ctx *compileCtx) childWithScope(s *scope) *compileCtx {
+	return &compileCtx{
+		result:        ctx.result,
+		resolver:      ctx.resolver,
+		scope:         s,
+		typeDefs:      ctx.typeDefs,
+		uses:          append([]string(nil), ctx.uses...),
+		helpers:       ctx.helpers,
+		ownNS:         ctx.ownNS,
+		allowFreeVars: ctx.allowFreeVars,
+		freeVars:      ctx.freeVars,
+		depth:         ctx.depth,
+	}
+}
+
+func (ctx *compileCtx) checkArity(pos ast.Position, displayName string, argCount, minArgs, maxArgs int) {
+	if argCount < 0 {
+		return
+	}
+	if minArgs >= 0 && argCount < minArgs {
+		ctx.addError(pos, "wrong_arity",
+			fmt.Sprintf("function %q expects at least %d argument(s), got %d", displayName, minArgs, argCount))
+		return
+	}
+	if maxArgs >= 0 && argCount > maxArgs {
+		ctx.addError(pos, "wrong_arity",
+			fmt.Sprintf("function %q expects at most %d argument(s), got %d", displayName, maxArgs, argCount))
+	}
+}
+
+func (ctx *compileCtx) resolveCandidate(pos ast.Position, candidate, displayName string, argCount int) bool {
+	if ar, ok := ctx.resolver.(FunctionArityResolver); ok {
+		if minA, maxA, exists := ar.ResolveFunctionArity(candidate); exists {
+			ctx.checkArity(pos, displayName, argCount, minA, maxA)
+			ctx.addDep(candidate)
+			return true
+		}
+		return false
+	}
+	if _, exists := ctx.resolver.ResolveFunction(candidate); exists {
+		ctx.addDep(candidate)
+		return true
+	}
+	return false
+}
+
+func (ctx *compileCtx) resolveFn(pos ast.Position, name string, argCount int) {
+	// DEBUG and PRINT are variadic runtime-intercepted builtins.
+	upper := strings.ToUpper(name)
+	if upper == "DEBUG" || upper == "PRINT" {
+		return
+	}
+
 	// A local lambda shadows every function of the same name, as it does in
 	// the executor. It is a value, not a dependency, so nothing is recorded.
 	if ctx.scope.typeOf(name) == typeLambda {
+		return
+	}
+
+	// Private module helper declared in the same .dtl file.
+	if h, ok := ctx.helpers[name]; ok {
+		minA, maxA := ParamArity(h.Params)
+		ctx.checkArity(pos, name, argCount, minA, maxA)
 		return
 	}
 
@@ -560,24 +708,27 @@ func (ctx *compileCtx) resolveFn(pos ast.Position, name string) {
 		ctx.addDep(name)
 		return
 	}
-	if _, exists := ctx.resolver.ResolveFunction(name); exists {
-		ctx.addDep(name)
+
+	// 1. Explicit `use` namespaces take precedence over ambient builtins,
+	// matching executor.callFunction -> resolveViaUses.
+	for _, ns := range ctx.uses {
+		for _, qualified := range []string{"app:" + ns + "::" + name, ns + "::" + name} {
+			if ctx.resolveCandidate(pos, qualified, name, argCount) {
+				return
+			}
+		}
+	}
+
+	// 2. Direct / builtin / fully-qualified lookup.
+	if ctx.resolveCandidate(pos, name, name, argCount) {
 		return
 	}
 
-	// Not a bare name the registry knows. Try the namespaces the function
-	// declared with `use`, in the same order and the same two forms the
-	// executor tries at runtime (see evalCall's use-statement fallback). The
-	// registry only ever holds the qualified key, so this is the only way a
-	// cross-pack call can resolve — and matching the executor exactly is what
-	// keeps "compiles" and "runs" from disagreeing.
-	for _, ns := range ctx.uses {
-		for _, qualified := range []string{"app:" + ns + "::" + name, ns + "::" + name} {
-			if _, exists := ctx.resolver.ResolveFunction(qualified); exists {
-				// Record the dependency the pack actually has. The bare name
-				// exists in no registry, so tracking it would make the
-				// cross-pack dependency invisible to install ordering.
-				ctx.addDep(qualified)
+	// 3. Implicit own-pack namespace fallback (so sibling functions in the same
+	// pack can call each other without repeating `use <own.pack>`).
+	if ctx.ownNS != "" && !strings.Contains(name, "::") {
+		for _, qualified := range []string{"app:" + ctx.ownNS + "::" + name, ctx.ownNS + "::" + name} {
+			if ctx.resolveCandidate(pos, qualified, name, argCount) {
 				return
 			}
 		}

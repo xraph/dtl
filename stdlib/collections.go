@@ -106,8 +106,10 @@ func fnMap(args []any) (any, error) {
 		return nil, fmt.Errorf("map: first argument must be an array")
 	}
 	result := make([]any, 0, len(arr))
+	var oneArg [1]any
 	for _, item := range arr {
-		val, err := executor.CallLambda(context.Background(), args[1], []any{item}, time.Time{}, 0)
+		oneArg[0] = item
+		val, err := executor.CallLambda(context.Background(), args[1], oneArg[:], time.Time{}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("map: %w", err)
 		}
@@ -125,8 +127,10 @@ func fnFilter(args []any) (any, error) {
 	// at worst, against one growth per doubling otherwise. On a 100-element
 	// array the repeated growth was over half the remaining allocations.
 	result := make([]any, 0, len(arr))
+	var oneArg [1]any
 	for _, item := range arr {
-		val, err := executor.CallLambda(context.Background(), args[1], []any{item}, time.Time{}, 0)
+		oneArg[0] = item
+		val, err := executor.CallLambda(context.Background(), args[1], oneArg[:], time.Time{}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("filter: %w", err)
 		}
@@ -143,8 +147,11 @@ func fnReduce(args []any) (any, error) {
 		return nil, fmt.Errorf("reduce: first argument must be an array")
 	}
 	acc := args[1]
+	var twoArgs [2]any
 	for _, item := range arr {
-		val, err := executor.CallLambda(context.Background(), args[2], []any{acc, item}, time.Time{}, 0)
+		twoArgs[0] = acc
+		twoArgs[1] = item
+		val, err := executor.CallLambda(context.Background(), args[2], twoArgs[:], time.Time{}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("reduce: %w", err)
 		}
@@ -259,10 +266,10 @@ func fnUnique(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("unique: first argument must be an array")
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, len(arr))
 	result := make([]any, 0, len(arr))
 	for _, v := range arr {
-		key := fmt.Sprintf("%v", v)
+		key := executor.CanonicalKey(v)
 		if !seen[key] {
 			seen[key] = true
 			result = append(result, v)
@@ -499,61 +506,56 @@ func fnAvg(args []any) (any, error) {
 }
 
 func fnMin(args []any) (any, error) {
-	// Array aggregate: min([1, 2, 3])
 	if arr, ok := args[0].([]any); ok && len(args) == 1 {
-		if len(arr) == 0 {
-			return nil, nil
-		}
-		result := executor.ToFloat(arr[0])
-		for _, v := range arr[1:] {
-			f := executor.ToFloat(v)
-			if f < result {
-				result = f
-			}
-		}
-		return result, nil
+		return selectExtreme(arr, true), nil
 	}
-	// Scalar overload: min(3, 5, 1)
 	if len(args) > 1 {
-		result := executor.ToFloat(args[0])
-		for _, a := range args[1:] {
-			f := executor.ToFloat(a)
-			if f < result {
-				result = f
-			}
-		}
-		return result, nil
+		return selectExtreme(args, true), nil
 	}
 	return args[0], nil
 }
 
 func fnMax(args []any) (any, error) {
-	// Array aggregate: max([1, 2, 3])
 	if arr, ok := args[0].([]any); ok && len(args) == 1 {
-		if len(arr) == 0 {
-			return nil, nil
-		}
-		result := executor.ToFloat(arr[0])
-		for _, v := range arr[1:] {
-			f := executor.ToFloat(v)
-			if f > result {
-				result = f
-			}
-		}
-		return result, nil
+		return selectExtreme(arr, false), nil
 	}
-	// Scalar overload: max(3, 5, 1)
 	if len(args) > 1 {
-		result := executor.ToFloat(args[0])
-		for _, a := range args[1:] {
-			f := executor.ToFloat(a)
-			if f > result {
-				result = f
-			}
-		}
-		return result, nil
+		return selectExtreme(args, false), nil
 	}
 	return args[0], nil
+}
+
+// selectExtreme finds the minimum or maximum element across numbers, strings,
+// and datetimes using executor.Order, ignoring nil entries and returning
+// float64 for numeric inputs to preserve legacy numeric aggregate types.
+func selectExtreme(items []any, wantMin bool) any {
+	var best any
+	hasBest := false
+	allNumeric := true
+	for _, v := range items {
+		if v == nil {
+			continue
+		}
+		if _, isNum := executor.NormalizeNumber(v); !isNum {
+			allNumeric = false
+		}
+		if !hasBest {
+			best = v
+			hasBest = true
+			continue
+		}
+		cmp := executor.Order(v, best)
+		if (wantMin && cmp < 0) || (!wantMin && cmp > 0) {
+			best = v
+		}
+	}
+	if !hasBest {
+		return nil
+	}
+	if allNumeric {
+		return executor.ToFloat(best)
+	}
+	return best
 }
 
 func fnCount(args []any) (any, error) {
@@ -700,11 +702,9 @@ func fnIncludes(args []any) (any, error) {
 }
 
 // indexOfElement is the position of the first element equal to target, or -1.
-// Equality is by printed form, which is what includes has always used.
 func indexOfElement(arr []any, target any) int {
-	want := fmt.Sprintf("%v", target)
 	for i, item := range arr {
-		if fmt.Sprintf("%v", item) == want {
+		if executor.Equal(item, target) {
 			return i
 		}
 	}
@@ -875,14 +875,16 @@ func fnDistinctBy(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("distinct_by: first argument must be an array")
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]bool, len(arr))
 	result := make([]any, 0, len(arr))
+	var oneArg [1]any
 	for _, item := range arr {
-		key, err := executor.CallLambda(context.Background(), args[1], []any{item}, time.Time{}, 0)
+		oneArg[0] = item
+		key, err := executor.CallLambda(context.Background(), args[1], oneArg[:], time.Time{}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("distinct_by: %w", err)
 		}
-		k := fmt.Sprintf("%v", key)
+		k := executor.CanonicalKey(key)
 		if !seen[k] {
 			seen[k] = true
 			result = append(result, item)

@@ -350,8 +350,8 @@ func (l *Lexer) scanToken() {
 		return
 	}
 
-	// Identifier or keyword
-	if isIdentStart(ch) {
+	// Identifier or keyword (ASCII or multibyte UTF-8 letter)
+	if r, _ := l.peekRune(); isIdentStartRune(r) {
 		l.scanIdent()
 		return
 	}
@@ -571,6 +571,23 @@ func (l *Lexer) scanNumber() {
 		}
 	}
 
+	// Check for scientific notation exponent: e.g. 1e-4, 2.5E+6, 1E4
+	if !l.atEnd() && (l.peek() == 'e' || l.peek() == 'E') {
+		expOff := 1
+		if l.peekAt(expOff) == '+' || l.peekAt(expOff) == '-' {
+			expOff++
+		}
+		if isDigit(l.peekAt(expOff)) {
+			isFloat = true
+			for range expOff {
+				l.advance()
+			}
+			for !l.atEnd() && isDigit(l.peek()) {
+				l.advance()
+			}
+		}
+	}
+
 	val := string(l.src[start:l.pos])
 	if isFloat {
 		l.emitAt(TokenFloat, val, startPos)
@@ -583,16 +600,27 @@ func (l *Lexer) scanIdent() {
 	start := l.pos
 	startPos := l.currentPos()
 
-	for !l.atEnd() && isIdentPart(l.peek()) {
-		l.advance()
+	for !l.atEnd() {
+		r, w := l.peekRune()
+		if !isIdentPartRune(r) {
+			break
+		}
+		l.advanceBytes(w)
 	}
 
 	val := string(l.src[start:l.pos])
 	if tt, ok := keywords[val]; ok {
 		l.emitAt(tt, val, startPos)
 	} else {
-		l.emitAt(TokenIdent, val, startPos)
+		l.emitAt(ttIdentOrKeyword(val), val, startPos)
 	}
+}
+
+func ttIdentOrKeyword(val string) TokenType {
+	if tt, ok := keywords[val]; ok {
+		return tt
+	}
+	return TokenIdent
 }
 
 func (l *Lexer) scanOperator() {
@@ -751,16 +779,23 @@ func (l *Lexer) scanOperator() {
 	case '$':
 		// $ prefix for parameter references in query context — treat as ident
 		l.advance()
-		if !l.atEnd() && isIdentStart(l.peek()) {
-			start := l.pos
-			for !l.atEnd() && isIdentPart(l.peek()) {
-				l.advance()
+		if !l.atEnd() {
+			r, _ := l.peekRune()
+			if isIdentStartRune(r) {
+				start := l.pos
+				for !l.atEnd() {
+					pr, pw := l.peekRune()
+					if !isIdentPartRune(pr) {
+						break
+					}
+					l.advanceBytes(pw)
+				}
+				val := "$" + string(l.src[start:l.pos])
+				l.emitAt(TokenIdent, val, pos)
+				return
 			}
-			val := "$" + string(l.src[start:l.pos])
-			l.emitAt(TokenIdent, val, pos)
-		} else {
-			l.addError("expected identifier after $")
 		}
+		l.addError("expected identifier after $")
 	default:
 		l.advance()
 		l.addError(fmt.Sprintf("unexpected character: %c", ch))
@@ -829,6 +864,25 @@ func (l *Lexer) advance() {
 	}
 }
 
+func (l *Lexer) advanceBytes(n int) {
+	if l.pos+n > len(l.src) {
+		n = len(l.src) - l.pos
+	}
+	l.pos += n
+	l.col += n
+}
+
+func (l *Lexer) peekRune() (rune, int) {
+	if l.pos >= len(l.src) {
+		return 0, 0
+	}
+	b := l.src[l.pos]
+	if b < utf8.RuneSelf {
+		return rune(b), 1
+	}
+	return utf8.DecodeRune(l.src[l.pos:])
+}
+
 func (l *Lexer) currentPos() ast.Position {
 	return ast.Position{Line: l.line, Column: l.col}
 }
@@ -852,18 +906,16 @@ func (l *Lexer) lastTokenType() TokenType {
 	return l.tokens[len(l.tokens)-1].Type
 }
 
-func isIdentStart(ch byte) bool {
-	if ch >= utf8.RuneSelf {
-		r, _ := utf8.DecodeRune([]byte{ch})
-		return unicode.IsLetter(r) || r == '_'
+func isIdentStartRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
 	}
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+	return r != utf8.RuneError && (unicode.IsLetter(r) || r == '_')
 }
 
-func isIdentPart(ch byte) bool {
-	if ch >= utf8.RuneSelf {
-		r, _ := utf8.DecodeRune([]byte{ch})
-		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+func isIdentPartRune(r rune) bool {
+	if r < utf8.RuneSelf {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
 	}
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+	return r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_')
 }

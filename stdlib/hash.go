@@ -1,6 +1,7 @@
 package stdlib
 
 import (
+	"crypto/hmac"
 	"crypto/md5"  //#nosec G501 -- see the note on registerHash
 	"crypto/sha1" //#nosec G505 -- see the note on registerHash
 	"crypto/sha256"
@@ -27,6 +28,8 @@ import (
 func registerHash(m map[string]*executor.BuiltinFunc) {
 	register(m, "hash::sha256", 1, 1, fnSHA256,
 		"hash::sha256(s) -> string -- SHA-256 digest as lowercase hex")
+	register(m, "hash::hmac_sha256", 2, 2, fnHMACSHA256,
+		"hash::hmac_sha256(s, key) -> string -- HMAC-SHA256 signature as lowercase hex")
 	register(m, "hash::sha384", 1, 1, fnSHA384,
 		"hash::sha384(s) -> string -- SHA-384 digest as lowercase hex")
 	register(m, "hash::sha512", 1, 1, fnSHA512,
@@ -42,6 +45,12 @@ func registerHash(m map[string]*executor.BuiltinFunc) {
 func fnSHA256(args []any) (any, error) {
 	sum := sha256.Sum256([]byte(executor.ToString(args[0])))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func fnHMACSHA256(args []any) (any, error) {
+	mac := hmac.New(sha256.New, []byte(executor.ToString(args[1])))
+	_, _ = mac.Write([]byte(executor.ToString(args[0])))
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func fnSHA384(args []any) (any, error) {

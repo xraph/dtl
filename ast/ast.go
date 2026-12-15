@@ -17,6 +17,7 @@ type FnAST struct {
 	Body       []StmtNode    // one or more statements
 	IsOneLiner bool          // true for => syntax
 	TypeDefs   []TypeDefStmt // local type aliases defined before fn
+	Helpers    []*FnAST      // optional private helper functions declared in the same module
 }
 
 // TypeDefStmt represents a local type alias: type Name = record { ... }
@@ -208,10 +209,11 @@ type ObjectExpr struct {
 	Fields []ObjectField
 }
 
-// ObjectField is a single key-value pair in an object literal.
+// ObjectField is a single key-value pair (or `...expr` spread) in an object literal.
 type ObjectField struct {
-	Key   string
-	Value ExprNode
+	Key    string
+	Value  ExprNode
+	Spread bool
 }
 
 func (e *ObjectExpr) exprNode()         {}
@@ -226,11 +228,32 @@ type ArrayExpr struct {
 func (e *ArrayExpr) exprNode()         {}
 func (e *ArrayExpr) ExprPos() Position { return e.Pos }
 
+// SpreadExpr expands an array inside an array literal: [1, ...xs, 4]
+type SpreadExpr struct {
+	Pos   Position
+	Value ExprNode
+}
+
+func (e *SpreadExpr) exprNode()         {}
+func (e *SpreadExpr) ExprPos() Position { return e.Pos }
+
+// BlockExpr evaluates statements in a nested lexical scope and yields the last
+// value or early return. Used for multi-line `for` blocks, indented block
+// lambdas, and `let x = expr in body` expressions.
+type BlockExpr struct {
+	Pos   Position
+	Stmts []StmtNode
+}
+
+func (e *BlockExpr) exprNode()         {}
+func (e *BlockExpr) ExprPos() Position { return e.Pos }
+
 // IndexExpr accesses an element by index: arr[0], map["key"]
 type IndexExpr struct {
-	Pos    Position
-	Object ExprNode
-	Index  ExprNode
+	Pos      Position
+	Object   ExprNode
+	Index    ExprNode
+	Optional bool // true for ?.[idx] or within an optional chain
 }
 
 func (e *IndexExpr) exprNode()         {}

@@ -45,6 +45,7 @@ func registerDatetime(m map[string]*executor.BuiltinFunc) {
 	// Pipe-friendly aliases: "add" and "subtract" are registered under the
 	// namespaced form to avoid collision with arithmetic. Users pipe like:
 	//   dt | dt_add(7, "days")
+	alias(m, "format", "dt_format")
 	alias(m, "system::datetime::add", "dt_add")
 	alias(m, "system::datetime::subtract", "dt_subtract")
 	alias(m, "system::datetime::diff", "diff")

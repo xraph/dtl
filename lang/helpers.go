@@ -16,7 +16,7 @@ func extractWordPrefix(source string, position int) string {
 	start := end
 	for start > 0 {
 		ch := source[start-1]
-		if isIdentChar(ch) {
+		if isIdentChar(ch) || ch == ':' {
 			start--
 		} else {
 			break
@@ -36,12 +36,28 @@ func extractWordAtPosition(source string, position int) string {
 		position = len(source)
 	}
 	start := position
-	for start > 0 && isIdentChar(source[start-1]) {
-		start--
+	for start > 0 {
+		if isIdentChar(source[start-1]) {
+			start--
+			continue
+		}
+		if start >= 2 && source[start-1] == ':' && source[start-2] == ':' {
+			start -= 2
+			continue
+		}
+		break
 	}
 	end := position
-	for end < len(source) && isIdentChar(source[end]) {
-		end++
+	for end < len(source) {
+		if isIdentChar(source[end]) {
+			end++
+			continue
+		}
+		if end+1 < len(source) && source[end] == ':' && source[end+1] == ':' {
+			end += 2
+			continue
+		}
+		break
 	}
 	if start == end {
 		return ""

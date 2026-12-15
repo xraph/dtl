@@ -28,8 +28,9 @@ type Parser struct {
 	// `when <pattern> => <result>`, and patterns are parsed through
 	// parsePrimary, so `when FOO => x` would otherwise read FOO's trailing
 	// arrow as a lambda and swallow the arm's result as its body.
-	inPattern bool
-	depth     int
+	inPattern    bool
+	suppressInOp bool
+	depth        int
 }
 
 const maxParseDepth = 256
@@ -54,6 +55,31 @@ func Parse(source string) (*ast.FnAST, []ParseError) {
 	p.current = tokens[0]
 
 	fn := p.parseFunction()
+	allFns := []*ast.FnAST{fn}
+	allTypes := append([]ast.TypeDefStmt(nil), fn.TypeDefs...)
+
+	p.skipLayout()
+	for len(p.errors) == 0 && (p.current.Type == lexer.TokenFn || p.current.Type == lexer.TokenTypeKw) {
+		nextFn := p.parseFunction()
+		allTypes = append(allTypes, nextFn.TypeDefs...)
+		allFns = append(allFns, nextFn)
+		p.skipLayout()
+	}
+
+	if len(allFns) > 1 {
+		primary := allFns[len(allFns)-1]
+		primary.TypeDefs = allTypes
+		primary.Helpers = allFns[:len(allFns)-1]
+		for _, h := range primary.Helpers {
+			h.TypeDefs = allTypes
+		}
+		fn = primary
+	}
+
+	if len(p.errors) == 0 && p.current.Type != lexer.TokenEOF {
+		p.addError(fmt.Sprintf("unexpected token after function body: %s", friendlyTokenName(p.current.Type)))
+	}
+
 	if len(p.errors) > 0 {
 		return fn, p.errors
 	}
@@ -398,9 +424,9 @@ func (p *Parser) parseBlock() []ast.StmtNode {
 		p.advance()
 	}
 
-	for p.current.Type != lexer.TokenDedent && p.current.Type != lexer.TokenEOF {
+	for p.current.Type != lexer.TokenDedent && p.current.Type != lexer.TokenEOF && p.current.Type != lexer.TokenRParen {
 		p.skipNewlines()
-		if p.current.Type == lexer.TokenDedent || p.current.Type == lexer.TokenEOF {
+		if p.current.Type == lexer.TokenDedent || p.current.Type == lexer.TokenEOF || p.current.Type == lexer.TokenRParen {
 			break
 		}
 		stmt := p.parseStmt()
@@ -611,6 +637,13 @@ func (p *Parser) parseAnd() ast.ExprNode {
 // ! / not (unary, right-associative)
 func (p *Parser) parseNot() ast.ExprNode {
 	if p.current.Type == lexer.TokenBang || p.current.Type == lexer.TokenNot {
+		p.depth++
+		defer func() { p.depth-- }()
+		if p.depth > maxParseDepth {
+			p.addError("maximum expression nesting depth exceeded")
+			p.advance()
+			return &ast.LiteralExpr{Pos: p.current.Pos, Value: nil, Type: "null"}
+		}
 		op := p.advance()
 		operand := p.parseNot()
 		return &ast.UnaryExpr{Pos: op.Pos, Op: "!", Operand: operand}
@@ -626,7 +659,7 @@ func (p *Parser) parseComparison() ast.ExprNode {
 		p.skipNewlines()
 		right := p.parseAddition()
 		left = &ast.BinaryExpr{Pos: op.Pos, Op: op.Val, Left: left, Right: right}
-	} else if p.current.Type == lexer.TokenIn {
+	} else if !p.suppressInOp && p.current.Type == lexer.TokenIn {
 		inTok := p.advance()
 		p.skipNewlines()
 		collection := p.parseAddition()
@@ -686,27 +719,37 @@ func (p *Parser) parseUnary() ast.ExprNode {
 // Postfix: field access, optional chaining, indexing, function call
 func (p *Parser) parsePostfix() ast.ExprNode {
 	left := p.parsePrimary()
+	optionalChain := false
 
 	for {
 		switch p.current.Type {
 		case lexer.TokenDot:
 			p.advance()
-			fieldTok := p.expect(lexer.TokenIdent)
+			fieldTok := p.expectName()
 			left = &ast.FieldAccessExpr{
-				Pos: fieldTok.Pos, Object: left, Field: fieldTok.Val, Optional: false,
+				Pos: fieldTok.Pos, Object: left, Field: fieldTok.Val, Optional: optionalChain,
 			}
 		case lexer.TokenQDot:
+			pos := p.current.Pos
 			p.advance()
-			fieldTok := p.expect(lexer.TokenIdent)
-			left = &ast.FieldAccessExpr{
-				Pos: fieldTok.Pos, Object: left, Field: fieldTok.Val, Optional: true,
+			optionalChain = true
+			if p.current.Type == lexer.TokenLBracket {
+				p.advance()
+				index := p.parseExpr()
+				p.expect(lexer.TokenRBracket)
+				left = &ast.IndexExpr{Pos: pos, Object: left, Index: index, Optional: true}
+			} else {
+				fieldTok := p.expectName()
+				left = &ast.FieldAccessExpr{
+					Pos: fieldTok.Pos, Object: left, Field: fieldTok.Val, Optional: true,
+				}
 			}
 		case lexer.TokenLBracket:
 			pos := p.current.Pos
 			p.advance()
 			index := p.parseExpr()
 			p.expect(lexer.TokenRBracket)
-			left = &ast.IndexExpr{Pos: pos, Object: left, Index: index}
+			left = &ast.IndexExpr{Pos: pos, Object: left, Index: index, Optional: optionalChain}
 		case lexer.TokenLParen:
 			// Function call on an expression (e.g., result of field access)
 			if ident, ok := left.(*ast.IdentExpr); ok {
@@ -773,6 +816,8 @@ func (p *Parser) parsePrimary() ast.ExprNode {
 		return p.parseRaise()
 	case lexer.TokenFn:
 		return p.parseFnLambda()
+	case lexer.TokenLet:
+		return p.parseLetExpr()
 	default:
 		p.addError(fmt.Sprintf("unexpected token: %s", p.current.Type))
 		p.advance()
@@ -942,7 +987,10 @@ func (p *Parser) parseGroupOrLambda() ast.ExprNode {
 	p.current = savedCurrent
 	p.errors = p.errors[:savedErrors]
 
+	prevSuppress := p.suppressInOp
+	p.suppressInOp = false
 	expr := p.parseExpr()
+	p.suppressInOp = prevSuppress
 	p.expect(lexer.TokenRParen)
 	return expr
 }
@@ -955,8 +1003,13 @@ func (p *Parser) parseFnLambda() ast.ExprNode {
 	fnTok := p.advance() // consume fn
 	p.expect(lexer.TokenLParen)
 	var params []string
-	for p.current.Type == lexer.TokenIdent {
+	for {
+		p.skipLayout()
+		if p.current.Type != lexer.TokenIdent {
+			break
+		}
 		params = append(params, p.advance().Val)
+		p.skipLayout()
 		if p.current.Type == lexer.TokenComma {
 			p.advance()
 			continue
@@ -964,20 +1017,73 @@ func (p *Parser) parseFnLambda() ast.ExprNode {
 		break
 	}
 	p.expect(lexer.TokenRParen)
+	if p.current.Type == lexer.TokenColon {
+		p.advance()
+		stmts := p.parseBlock()
+		return &ast.LambdaExpr{
+			Pos:    fnTok.Pos,
+			Params: params,
+			Body:   &ast.BlockExpr{Pos: fnTok.Pos, Stmts: stmts},
+		}
+	}
 	p.expect(lexer.TokenArrow)
+	p.skipNewlines()
+	if p.current.Type == lexer.TokenIndent && (p.peekAhead(1).Type == lexer.TokenLet || p.peekAhead(1).Type == lexer.TokenReturn || p.peekAhead(1).Type == lexer.TokenUse) {
+		stmts := p.parseBlock()
+		return &ast.LambdaExpr{
+			Pos:    fnTok.Pos,
+			Params: params,
+			Body:   &ast.BlockExpr{Pos: fnTok.Pos, Stmts: stmts},
+		}
+	}
 	p.skipLayout()
 	body := p.parseExpr()
 	return &ast.LambdaExpr{Pos: fnTok.Pos, Params: params, Body: body}
 }
 
+// parseLetExpr parses `let name = value in body`, enabling local bindings
+// inside single-expression lambdas and nested expressions.
+func (p *Parser) parseLetExpr() ast.ExprNode {
+	letTok := p.advance() // consume 'let'
+	nameTok := p.expect(lexer.TokenIdent)
+	p.expect(lexer.TokenAssign)
+	p.skipLayout()
+	prevSuppress := p.suppressInOp
+	p.suppressInOp = true
+	val := p.parsePipe()
+	p.suppressInOp = prevSuppress
+	p.skipLayout()
+	p.expect(lexer.TokenIn)
+	p.skipLayout()
+	body := p.parseExpr()
+	return &ast.BlockExpr{
+		Pos: letTok.Pos,
+		Stmts: []ast.StmtNode{
+			&ast.LetStmt{Pos: letTok.Pos, Name: nameTok.Val, Value: val},
+			&ast.ExprStmt{Pos: body.ExprPos(), Expr: body},
+		},
+	}
+}
+
 func (p *Parser) parseArray() ast.ExprNode {
+	prevSuppress := p.suppressInOp
+	p.suppressInOp = false
+	defer func() { p.suppressInOp = prevSuppress }()
+
 	pos := p.current.Pos
 	p.advance() // consume [
 	p.skipLayout()
 
 	elements := make([]ast.ExprNode, 0, 8)
 	for p.current.Type != lexer.TokenRBracket && p.current.Type != lexer.TokenEOF {
-		elem := p.parseExpr()
+		var elem ast.ExprNode
+		if p.current.Type == lexer.TokenEllipsis {
+			spPos := p.current.Pos
+			p.advance()
+			elem = &ast.SpreadExpr{Pos: spPos, Value: p.parseExpr()}
+		} else {
+			elem = p.parseExpr()
+		}
 		elements = append(elements, elem)
 		p.skipLayout()
 		if p.current.Type == lexer.TokenComma {
@@ -992,12 +1098,30 @@ func (p *Parser) parseArray() ast.ExprNode {
 }
 
 func (p *Parser) parseObject() ast.ExprNode {
+	prevSuppress := p.suppressInOp
+	p.suppressInOp = false
+	defer func() { p.suppressInOp = prevSuppress }()
+
 	pos := p.current.Pos
 	p.advance() // consume {
 	p.skipLayout()
 
 	fields := make([]ast.ObjectField, 0, 4)
 	for p.current.Type != lexer.TokenRBrace && p.current.Type != lexer.TokenEOF {
+		if p.current.Type == lexer.TokenEllipsis {
+			p.advance()
+			p.skipLayout()
+			spreadVal := p.parseExpr()
+			fields = append(fields, ast.ObjectField{Value: spreadVal, Spread: true})
+			p.skipLayout()
+			if p.current.Type == lexer.TokenComma {
+				p.advance()
+				p.skipLayout()
+				continue
+			}
+			break
+		}
+
 		// Object keys are normally identifiers, but reserved keywords
 		// like `and`, `or`, `not`, `query`, `match` are routinely used
 		// as keys in query DSLs and HTTP-style payload shapes. Accept
@@ -1014,10 +1138,17 @@ func (p *Parser) parseObject() ast.ExprNode {
 		default:
 			keyTok = p.expect(lexer.TokenIdent)
 		}
-		p.expect(lexer.TokenColon)
-		p.skipLayout()
-		value := p.parseExpr()
-		fields = append(fields, ast.ObjectField{Key: keyTok.Val, Value: value})
+		if keyTok.Type == lexer.TokenIdent && (p.current.Type == lexer.TokenComma || p.current.Type == lexer.TokenRBrace || p.current.Type == lexer.TokenNewline || p.current.Type == lexer.TokenDedent) {
+			fields = append(fields, ast.ObjectField{
+				Key:   keyTok.Val,
+				Value: &ast.IdentExpr{Pos: keyTok.Pos, Name: keyTok.Val},
+			})
+		} else {
+			p.expect(lexer.TokenColon)
+			p.skipLayout()
+			value := p.parseExpr()
+			fields = append(fields, ast.ObjectField{Key: keyTok.Val, Value: value})
+		}
 		p.skipLayout()
 		if p.current.Type == lexer.TokenComma {
 			p.advance()
@@ -1154,20 +1285,20 @@ func (p *Parser) parsePattern() ast.PatternNode {
 		return &ast.WildcardPattern{Pos: pos}
 	}
 
-	// Comparison pattern: < 0, >= 100, == "OK"
+	// Comparison pattern: < 0, >= 100, < -10, == "OK"
 	if p.match(lexer.TokenLt, lexer.TokenGt, lexer.TokenLe, lexer.TokenGe, lexer.TokenEq, lexer.TokenNe) {
 		op := p.advance()
-		value := p.parsePrimary()
+		value := p.parsePatternOperand()
 		return &ast.ComparisonPattern{Pos: pos, Op: op.Val, Value: value}
 	}
 
-	// Literal or range pattern
-	left := p.parsePrimary()
+	// Literal or range pattern (supports negative numbers: -1, -10..-2)
+	left := p.parsePatternOperand()
 
-	// Check for range: 1..10
+	// Check for range: 1..10 or -10..-2
 	if p.current.Type == lexer.TokenDotDot {
 		p.advance()
-		right := p.parsePrimary()
+		right := p.parsePatternOperand()
 		return &ast.RangePattern{Pos: pos, Low: left, High: right}
 	}
 
@@ -1178,6 +1309,29 @@ func (p *Parser) parsePattern() ast.PatternNode {
 
 	// Fallback: wrap expression as comparison with ==
 	return &ast.ComparisonPattern{Pos: pos, Op: "==", Value: left}
+}
+
+func (p *Parser) parsePatternOperand() ast.ExprNode {
+	if p.current.Type == lexer.TokenMinus {
+		minus := p.advance()
+		switch p.current.Type {
+		case lexer.TokenInt:
+			lit, _ := p.parseInt().(*ast.LiteralExpr)
+			if i, ok := lit.Value.(int64); ok {
+				return &ast.LiteralExpr{Pos: minus.Pos, Value: -i, Type: "int"}
+			}
+			return lit
+		case lexer.TokenFloat:
+			lit, _ := p.parseFloat().(*ast.LiteralExpr)
+			if f, ok := lit.Value.(float64); ok {
+				return &ast.LiteralExpr{Pos: minus.Pos, Value: -f, Type: "float"}
+			}
+			return lit
+		default:
+			return &ast.UnaryExpr{Pos: minus.Pos, Op: "-", Operand: p.parsePrimary()}
+		}
+	}
+	return p.parsePrimary()
 }
 
 // --- Try Expression ---
@@ -1231,15 +1385,11 @@ func (p *Parser) parseFor() ast.ExprNode {
 			}
 		}
 		if body == nil {
-			// Multiple statements — wrap last as the result
 			if len(stmts) > 0 {
-				if es, ok := stmts[len(stmts)-1].(*ast.ExprStmt); ok {
-					body = es.Expr
-				}
+				body = &ast.BlockExpr{Pos: forTok.Pos, Stmts: stmts}
+			} else {
+				body = &ast.LiteralExpr{Pos: forTok.Pos, Value: nil, Type: "null"}
 			}
-		}
-		if body == nil {
-			body = &ast.LiteralExpr{Pos: forTok.Pos, Value: nil, Type: "null"}
 		}
 	} else {
 		body = p.parseExpr()
@@ -1275,6 +1425,10 @@ func (p *Parser) parseQuery() ast.ExprNode {
 // --- Argument Lists ---
 
 func (p *Parser) parseArgList() []ast.ExprNode {
+	prevSuppress := p.suppressInOp
+	p.suppressInOp = false
+	defer func() { p.suppressInOp = prevSuppress }()
+
 	args := make([]ast.ExprNode, 0, 4)
 	p.skipLayout()
 	if p.current.Type == lexer.TokenRParen {

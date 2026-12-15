@@ -127,3 +127,20 @@ func BenchmarkRegistry_Validate(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkRegistry_CompileExpr_Eval(b *testing.B) {
+	reg := newTestRegistry()
+	ce, err := reg.CompileExpr("a + b * 2 - 1")
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	vars := map[string]any{"a": 10.0, "b": 5.0}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ce.Eval(ctx, vars); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
