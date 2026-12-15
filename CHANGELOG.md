@@ -1,3 +1,15 @@
+## [1.6.0](https://github.com/xraph/dtl/compare/v1.5.9...v1.6.0) (2026-12-15)
+
+### Features
+
+* add precompiled expressions, let/spread/membership syntax, and runtime perf fixes ([9dbc4cc](https://github.com/xraph/dtl/commit/9dbc4cce4062820602cc111266612f392d385f56))
+
+### Bug Fixes
+
+* **security:** harden depth and offset bounds with security tests ([585405f](https://github.com/xraph/dtl/commit/585405f006a2f24d1349a26ca29a86e6010a5a9c))
+* **security:** harden stdlib bounds across collections, datetime, json, math, path, and text ([ef3dc35](https://github.com/xraph/dtl/commit/ef3dc354b40cba0de643e7a262162f39127dae9c))
+* **stdlib:** follow-up json bounds update ([2ee8142](https://github.com/xraph/dtl/commit/2ee8142b47ecf8a98bf7e5550a192dfe58c42d33))
+
 ## [1.5.9](https://github.com/xraph/dtl/compare/v1.5.8...v1.5.9) (2026-12-15)
 
 ### Bug Fixes
