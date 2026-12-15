@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xraph/dtl/executor"
 )
@@ -71,7 +72,7 @@ func registerCore(m map[string]*executor.BuiltinFunc) {
 func fnLen(args []any) (any, error) {
 	switch v := args[0].(type) {
 	case string:
-		return int64(len([]rune(v))), nil
+		return int64(utf8.RuneCountInString(v)), nil
 	case []any:
 		return int64(len(v)), nil
 	case map[string]any:
@@ -167,7 +168,10 @@ func fnToString(args []any) (any, error) {
 func fnAbs(args []any) (any, error) {
 	v, _ := executor.NormalizeNumber(args[0])
 	if i, ok := v.(int64); ok && i != math.MinInt64 {
-		return absInt(i), nil
+		if i < 0 {
+			return -i, nil
+		}
+		return i, nil
 	}
 	return math.Abs(executor.ToFloat(v)), nil
 }

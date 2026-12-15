@@ -159,12 +159,19 @@ func fnDeepMerge(args []any) (any, error) {
 		if !ok {
 			return nil, fmt.Errorf("deep_merge: all arguments must be objects")
 		}
-		result = mergeInto(result, obj)
+		var err error
+		result, err = mergeInto(result, obj, 0)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
 
-func mergeInto(dst, src map[string]any) map[string]any {
+func mergeInto(dst, src map[string]any, depth int) (map[string]any, error) {
+	if depth > maxPathDepth {
+		return nil, fmt.Errorf("deep_merge: nesting deeper than %d levels", maxPathDepth)
+	}
 	out := make(map[string]any, len(dst)+len(src))
 	for k, v := range dst {
 		out[k] = v
@@ -178,12 +185,16 @@ func mergeInto(dst, src map[string]any) map[string]any {
 		exObj, exOK := existing.(map[string]any)
 		newObj, newOK := v.(map[string]any)
 		if exOK && newOK {
-			out[k] = mergeInto(exObj, newObj)
+			merged, err := mergeInto(exObj, newObj, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = merged
 			continue
 		}
 		out[k] = v
 	}
-	return out
+	return out, nil
 }
 
 func fnMapValues(args []any) (any, error) {

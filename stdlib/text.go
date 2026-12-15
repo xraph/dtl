@@ -3,8 +3,10 @@ package stdlib
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/xraph/dtl/executor"
 )
@@ -128,9 +130,21 @@ func fnJoin(args []any) (any, error) {
 		return executor.ToString(args[0]), nil
 	}
 	sep := executor.ToString(args[1])
+	totalBytes := 0
+	if len(arr) > 1 {
+		if uint64(len(arr)-1)*uint64(len(sep)) > executor.MaxStringBytes {
+			return nil, fmt.Errorf("join: output exceeds maximum %d bytes", executor.MaxStringBytes)
+		}
+		totalBytes = (len(arr) - 1) * len(sep)
+	}
 	parts := make([]string, len(arr))
 	for i, v := range arr {
-		parts[i] = executor.ToString(v)
+		s := executor.ToString(v)
+		totalBytes += len(s)
+		if totalBytes > executor.MaxStringBytes {
+			return nil, fmt.Errorf("join: output exceeds maximum %d bytes", executor.MaxStringBytes)
+		}
+		parts[i] = s
 	}
 	return strings.Join(parts, sep), nil
 }
@@ -155,50 +169,60 @@ func fnContains(args []any) (any, error) {
 
 func fnSubstr(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	start := int(executor.ToInt(args[1]))
+	rawStart := executor.ToInt(args[1])
 	runes := []rune(s)
 
-	if start < 0 {
-		start = 0
+	if rawStart < 0 {
+		rawStart = 0
 	}
-	if start >= len(runes) {
+	if rawStart >= int64(len(runes)) {
 		return "", nil
 	}
+	start := int(rawStart)
 
 	end := len(runes)
 	if len(args) > 2 {
-		length := int(executor.ToInt(args[2]))
-		end = start + length
-		if end > len(runes) {
-			end = len(runes)
+		rawLen := executor.ToInt(args[2])
+		if rawLen <= 0 {
+			return "", nil
+		}
+		remaining := len(runes) - start
+		if rawLen < int64(remaining) {
+			end = start + int(rawLen)
 		}
 	}
 
 	return string(runes[start:end]), nil
 }
 
+var (
+	reSlugify       = regexp.MustCompile(`[^a-z0-9-]`)
+	reExtractNumber = regexp.MustCompile(`[0-9]+\.?[0-9]*`)
+)
+
 func fnSlugify(args []any) (any, error) {
 	s := executor.ToString(args[0])
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.ReplaceAll(s, " ", "-")
-	// Remove non-alphanumeric except hyphens
-	re := regexp.MustCompile(`[^a-z0-9-]`)
-	s = re.ReplaceAllString(s, "")
-	return s, nil
+	return reSlugify.ReplaceAllString(s, ""), nil
 }
 
 func fnTruncate(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	maxLen := int(executor.ToInt(args[1]))
+	rawMax := executor.ToInt(args[1])
+	if rawMax <= 0 {
+		return "", nil
+	}
 	suffix := "..."
 	if len(args) > 2 {
 		suffix = executor.ToString(args[2])
 	}
 
 	runes := []rune(s)
-	if len(runes) <= maxLen {
+	if int64(len(runes)) <= rawMax {
 		return s, nil
 	}
+	maxLen := int(rawMax)
 	cutoff := maxLen - len([]rune(suffix))
 	if cutoff < 0 {
 		cutoff = 0
@@ -208,13 +232,11 @@ func fnTruncate(args []any) (any, error) {
 
 func fnExtractNumber(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	re := regexp.MustCompile(`[0-9]+\.?[0-9]*`)
-	match := re.FindString(s)
+	match := reExtractNumber.FindString(s)
 	if match == "" {
 		return nil, nil
 	}
-	var f float64
-	_, err := fmt.Sscanf(match, "%f", &f)
+	f, err := strconv.ParseFloat(match, 64)
 	if err != nil {
 		return nil, nil
 	}
@@ -262,7 +284,14 @@ func fnTitleCase(args []any) (any, error) {
 
 func fnPadLeft(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	length := int(executor.ToInt(args[1]))
+	rawLen := executor.ToInt(args[1])
+	if rawLen <= 0 {
+		return "", nil
+	}
+	if rawLen > executor.MaxStringBytes {
+		return nil, fmt.Errorf("pad_left: length %d exceeds maximum %d", rawLen, executor.MaxStringBytes)
+	}
+	length := int(rawLen)
 	pad := " "
 	if len(args) > 2 {
 		pad = executor.ToString(args[2])
@@ -270,19 +299,44 @@ func fnPadLeft(args []any) (any, error) {
 	if pad == "" {
 		pad = " "
 	}
-	for len([]rune(s)) < length {
-		s = pad + s
+	sRunes := []rune(s)
+	if len(sRunes) >= length {
+		return s, nil
 	}
-	runes := []rune(s)
-	if len(runes) > length {
-		s = string(runes[len(runes)-length:])
+	needed := length - len(sRunes)
+	padRunes := []rune(pad)
+	out := make([]rune, 0, length)
+	// Preserve exact behaviour when needed is not a multiple of len(padRunes):
+	// prepending `pad` repeatedly until >= length and taking the last `length`
+	// runes keeps the suffix of the first partial pad!
+	rem := needed % len(padRunes)
+	if rem > 0 {
+		out = append(out, padRunes[len(padRunes)-rem:]...)
 	}
-	return s, nil
+	for len(out)+len(sRunes) < length {
+		out = append(out, padRunes...)
+	}
+	out = append(out, sRunes...)
+	if len(out) > executor.MaxStringBytes {
+		return nil, fmt.Errorf("pad_left: output exceeds maximum %d bytes", executor.MaxStringBytes)
+	}
+	res := string(out)
+	if len(res) > executor.MaxStringBytes {
+		return nil, fmt.Errorf("pad_left: output exceeds maximum %d bytes", executor.MaxStringBytes)
+	}
+	return res, nil
 }
 
 func fnPadRight(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	length := int(executor.ToInt(args[1]))
+	rawLen := executor.ToInt(args[1])
+	if rawLen <= 0 {
+		return "", nil
+	}
+	if rawLen > executor.MaxStringBytes {
+		return nil, fmt.Errorf("pad_right: length %d exceeds maximum %d", rawLen, executor.MaxStringBytes)
+	}
+	length := int(rawLen)
 	pad := " "
 	if len(args) > 2 {
 		pad = executor.ToString(args[2])
@@ -290,14 +344,25 @@ func fnPadRight(args []any) (any, error) {
 	if pad == "" {
 		pad = " "
 	}
-	for len([]rune(s)) < length {
-		s = s + pad
+	sRunes := []rune(s)
+	if len(sRunes) >= length {
+		return s, nil
 	}
-	runes := []rune(s)
-	if len(runes) > length {
-		s = string(runes[:length])
+	padRunes := []rune(pad)
+	out := make([]rune, 0, length)
+	out = append(out, sRunes...)
+	for len(out) < length {
+		take := length - len(out)
+		if take > len(padRunes) {
+			take = len(padRunes)
+		}
+		out = append(out, padRunes[:take]...)
 	}
-	return s, nil
+	res := string(out)
+	if len(res) > executor.MaxStringBytes {
+		return nil, fmt.Errorf("pad_right: output exceeds maximum %d bytes", executor.MaxStringBytes)
+	}
+	return res, nil
 }
 
 func fnWordCount(args []any) (any, error) {
@@ -308,11 +373,14 @@ func fnWordCount(args []any) (any, error) {
 
 func fnRepeatStr(args []any) (any, error) {
 	s := executor.ToString(args[0])
-	n := int(executor.ToInt(args[1]))
-	if n < 0 {
-		n = 0
+	rawN := executor.ToInt(args[1])
+	if rawN <= 0 || len(s) == 0 {
+		return "", nil
 	}
-	return strings.Repeat(s, n), nil
+	if uint64(rawN) > executor.MaxStringBytes/uint64(len(s)) {
+		return nil, fmt.Errorf("repeat: output exceeds maximum %d bytes", executor.MaxStringBytes)
+	}
+	return strings.Repeat(s, int(rawN)), nil
 }
 
 func fnReverseText(args []any) (any, error) {
@@ -350,7 +418,7 @@ func runeIndex(s string, byteOffset int) int64 {
 	if byteOffset < 0 {
 		return -1
 	}
-	return int64(len([]rune(s[:byteOffset])))
+	return int64(utf8.RuneCountInString(s[:byteOffset]))
 }
 
 func fnIndexOf(args []any) (any, error) {

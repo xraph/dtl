@@ -306,6 +306,27 @@ func fnEndOf(args []any) (any, error) {
 	}
 }
 
+// daysFromCivil converts a proleptic Gregorian calendar date to days since
+// 1970-01-01 using integer math without time.Duration's ~290-year overflow.
+func daysFromCivil(y int64, m time.Month, d int) int64 {
+	mm := int64(m)
+	if mm <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
+	yoe := y - era*400
+	mp := mm + 9
+	if mm > 2 {
+		mp = mm - 3
+	}
+	doy := (153*mp+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
 func fnBusinessDaysBetween(args []any) (any, error) {
 	start, err := toTime(args[0])
 	if err != nil {
@@ -315,15 +336,38 @@ func fnBusinessDaysBetween(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !start.Before(end) {
+		return int64(0), nil
+	}
 
-	count := int64(0)
-	current := start
-	for current.Before(end) {
-		wd := current.Weekday()
+	loc := start.Location()
+	ys, ms, ds := start.Date()
+	ye, me, de := end.In(loc).Date()
+	days := daysFromCivil(int64(ye), me, de) - daysFromCivil(int64(ys), ms, ds)
+	if days < 0 {
+		days = 0
+	}
+
+	// Match exact iteration count of `for cur := start; cur.Before(end); cur = cur.AddDate(0,0,1)`
+	// including partial-day timestamps and DST transitions.
+	totalIter := days
+	sh, smin, ssec, snsec := start.Hour(), start.Minute(), start.Second(), start.Nanosecond()
+	for time.Date(ye, me, de+int(totalIter-days), sh, smin, ssec, snsec, loc).Before(end) {
+		totalIter++
+	}
+	for totalIter > 0 && !time.Date(ye, me, de+int(totalIter-1-days), sh, smin, ssec, snsec, loc).Before(end) {
+		totalIter--
+	}
+
+	fullWeeks := totalIter / 7
+	rem := int(totalIter % 7)
+	count := fullWeeks * 5
+	startWD := int(start.Weekday())
+	for i := 0; i < rem; i++ {
+		wd := time.Weekday((startWD + i) % 7)
 		if wd != time.Saturday && wd != time.Sunday {
 			count++
 		}
-		current = current.AddDate(0, 0, 1)
 	}
 	return count, nil
 }

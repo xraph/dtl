@@ -66,35 +66,40 @@ func fnTrunc(args []any) (any, error) {
 }
 
 func fnGCD(args []any) (any, error) {
-	a, b := absInt(executor.ToInt(args[0])), absInt(executor.ToInt(args[1]))
+	a, b := absUint64(executor.ToInt(args[0])), absUint64(executor.ToInt(args[1]))
 	for b != 0 {
 		a, b = b, a%b
 	}
-	return a, nil
+	if a > math.MaxInt64 {
+		return nil, fmt.Errorf("gcd: result overflows int64")
+	}
+	return int64(a), nil
 }
 
 func fnLCM(args []any) (any, error) {
-	a, b := absInt(executor.ToInt(args[0])), absInt(executor.ToInt(args[1]))
+	a, b := absUint64(executor.ToInt(args[0])), absUint64(executor.ToInt(args[1]))
 	if a == 0 || b == 0 {
 		return int64(0), nil
 	}
-	gcd, err := fnGCD(args)
-	if err != nil {
-		return nil, err
+	g := a
+	rem := b
+	for rem != 0 {
+		g, rem = rem, g%rem
 	}
-	g, _ := gcd.(int64)
-	// Divide before multiplying, so a large pair does not overflow on the way
-	// to a representable answer.
-	return a / g * b, nil
+	// Divide before multiplying to avoid intermediate overflow.
+	q := a / g
+	if q > uint64(math.MaxInt64)/b {
+		return nil, fmt.Errorf("lcm: result overflows int64")
+	}
+	return int64(q * b), nil
 }
 
-// absInt avoids the float round trip math.Abs would impose, which would lose
-// precision for integers beyond 2^53.
-func absInt(v int64) int64 {
+// absUint64 computes |v| safely for all int64 values including math.MinInt64.
+func absUint64(v int64) uint64 {
 	if v < 0 {
-		return -v
+		return uint64(^v) + 1
 	}
-	return v
+	return uint64(v)
 }
 
 func fnHypot(args []any) (any, error) {

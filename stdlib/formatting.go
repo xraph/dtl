@@ -3,6 +3,7 @@ package stdlib
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/xraph/dtl/executor"
@@ -22,42 +23,48 @@ func registerFormatting(m map[string]*executor.BuiltinFunc) {
 	alias(m, "system::formatting::format_percent", "format_percent")
 }
 
+const maxFormatDecimals = 100
+
 func fnFormatNumber(args []any) (any, error) {
 	n := executor.ToFloat(args[0])
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return strconv.FormatFloat(n, 'g', -1, 64), nil
+	}
 	decimals := 2
 	if len(args) > 1 {
-		decimals = int(executor.ToInt(args[1]))
+		rawDec := executor.ToInt(args[1])
+		if rawDec > maxFormatDecimals {
+			return nil, fmt.Errorf("format_number: decimals %d exceeds maximum %d", rawDec, maxFormatDecimals)
+		}
+		if rawDec < 0 {
+			rawDec = 0
+		}
+		decimals = int(rawDec)
 	}
 	separator := ","
 	if len(args) > 2 {
 		separator = executor.ToString(args[2])
 	}
 
-	// Determine decimal separator
 	decimalSep := "."
 	if separator == "." {
 		decimalSep = ","
 	}
 
-	// Format the number
 	negative := n < 0
 	n = math.Abs(n)
 
-	// Round to decimals
-	factor := math.Pow10(decimals)
-	n = math.Round(n*factor) / factor
-
-	// Split integer and decimal parts
-	intPart := int64(n)
+	raw := strconv.FormatFloat(n, 'f', decimals, 64)
+	intStr := raw
 	var decPart string
-	if decimals > 0 {
-		frac := n - float64(intPart)
-		decPart = fmt.Sprintf("%.*f", decimals, frac)
-		decPart = decPart[1:] // remove leading "0"
+	if dot := strings.IndexByte(raw, '.'); dot >= 0 {
+		intStr = raw[:dot]
+		decPart = raw[dot+1:]
+	}
+	if intStr == "0" && (decPart == "" || strings.Trim(decPart, "0") == "") {
+		negative = false
 	}
 
-	// Format integer part with thousands separator
-	intStr := fmt.Sprintf("%d", intPart)
 	if separator != "" && len(intStr) > 3 {
 		var sb strings.Builder
 		start := len(intStr) % 3
@@ -75,9 +82,7 @@ func fnFormatNumber(args []any) (any, error) {
 
 	result := intStr
 	if decimals > 0 {
-		// Replace "." with the actual decimal separator
-		decPart = strings.Replace(decPart, ".", decimalSep, 1)
-		result += decPart
+		result += decimalSep + decPart
 	}
 
 	if negative {
@@ -112,20 +117,30 @@ func fnFormatCurrency(args []any) (any, error) {
 		symbol = "R$"
 	}
 
-	// Format number with 2 decimal places
-	formatted, err := fnFormatNumber([]any{n, int64(2), ","})
+	// Format magnitude with 2 decimal places and place negative sign before symbol.
+	formatted, err := fnFormatNumber([]any{math.Abs(n), int64(2), ","})
 	if err != nil {
 		return nil, err
 	}
-
-	return symbol + executor.ToString(formatted), nil
+	numStr := executor.ToString(formatted)
+	if n < 0 && numStr != "0.00" {
+		return "-" + symbol + numStr, nil
+	}
+	return symbol + numStr, nil
 }
 
 func fnFormatPercent(args []any) (any, error) {
 	n := executor.ToFloat(args[0])
 	decimals := 1
 	if len(args) > 1 {
-		decimals = int(executor.ToInt(args[1]))
+		rawDec := executor.ToInt(args[1])
+		if rawDec > maxFormatDecimals {
+			return nil, fmt.Errorf("format_percent: decimals %d exceeds maximum %d", rawDec, maxFormatDecimals)
+		}
+		if rawDec < 0 {
+			rawDec = 0
+		}
+		decimals = int(rawDec)
 	}
 
 	// If value looks like a ratio (between -1 and 1 exclusive, and not 0), multiply by 100
@@ -133,5 +148,5 @@ func fnFormatPercent(args []any) (any, error) {
 		n *= 100
 	}
 
-	return fmt.Sprintf("%.*f%%", decimals, n), nil
+	return strconv.FormatFloat(n, 'f', decimals, 64) + "%", nil
 }

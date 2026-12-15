@@ -3,7 +3,9 @@ package stdlib
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/xraph/dtl/executor"
@@ -26,10 +28,53 @@ func registerJSON(m map[string]*executor.BuiltinFunc) {
 // without this a deeply nested untrusted payload is unbounded work on an
 // unbounded stack. 64 is far past any structure a transformation realistically
 // walks, while still stopping a document nested thousands deep.
-const maxJSONDepth = 64
+const (
+	maxJSONDepth  = 64
+	maxJSONIndent = 32
+)
+
+// checkJSONRawDepth rejects deeply nested payloads before encoding/json
+// allocates thousands of intermediate maps and slices.
+func checkJSONRawDepth(s string, maxDepth int) error {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				return fmt.Errorf("json::parse: nesting deeper than %d levels", maxDepth)
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return nil
+}
 
 func fnJSONParse(args []any) (any, error) {
 	s := executor.ToString(args[0])
+	if err := checkJSONRawDepth(s, maxJSONDepth); err != nil {
+		return nil, err
+	}
 
 	dec := json.NewDecoder(strings.NewReader(s))
 	// UseNumber is what preserves integers. Without it encoding/json produces
@@ -41,8 +86,8 @@ func fnJSONParse(args []any) (any, error) {
 	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("json::parse: %w", err)
 	}
-	// A second value after the first means the input was not one document.
-	if dec.More() {
+	// Ensure no trailing tokens (including stray closing braces/brackets or second values) remain.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("json::parse: unexpected trailing content after the top-level value")
 	}
 
@@ -98,15 +143,33 @@ func convertJSON(v any, depth int) (any, error) {
 	}
 }
 
+type limitedJSONBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedJSONBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		return 0, fmt.Errorf("serialized output exceeds maximum %d bytes", b.limit)
+	}
+	return b.buf.Write(p)
+}
+
 func fnJSONStringify(args []any) (any, error) {
 	indent := 0
 	if len(args) > 1 {
-		indent = int(executor.ToInt(args[1]))
+		rawIndent := executor.ToInt(args[1])
+		if rawIndent > maxJSONIndent {
+			return nil, fmt.Errorf("json::stringify: indent %d exceeds maximum %d", rawIndent, maxJSONIndent)
+		}
+		if rawIndent > 0 {
+			indent = int(rawIndent)
+		}
 	}
 
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	// Without this, encoding/json escapes <, > and & into < and friends,
+	lb := limitedJSONBuffer{limit: executor.MaxStringBytes}
+	enc := json.NewEncoder(&lb)
+	// Without this, encoding/json escapes <, > and & into \u003c and friends,
 	// which corrupts any string carrying markup for no benefit here.
 	enc.SetEscapeHTML(false)
 	if indent > 0 {
@@ -117,7 +180,7 @@ func fnJSONStringify(args []any) (any, error) {
 		return nil, fmt.Errorf("json::stringify: %w", err)
 	}
 	// Encode always appends a newline; callers want the document alone.
-	return strings.TrimSuffix(buf.String(), "\n"), nil
+	return strings.TrimSuffix(lb.buf.String(), "\n"), nil
 }
 
 func fnJSONIsValid(args []any) (any, error) {

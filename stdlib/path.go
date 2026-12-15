@@ -1,6 +1,7 @@
 package stdlib
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,10 +110,15 @@ func shallowCopy(v any) any {
 	}
 }
 
+const maxPathDepth = 64
+
 func fnPathSet(args []any) (any, error) {
 	segs := splitPath(executor.ToString(args[1]))
 	if len(segs) == 0 {
 		return args[2], nil
+	}
+	if len(segs) > maxPathDepth {
+		return nil, fmt.Errorf("path::set: path depth %d exceeds maximum %d", len(segs), maxPathDepth)
 	}
 	return setPath(args[0], segs, args[2]), nil
 }
@@ -157,6 +163,9 @@ func fnPathDelete(args []any) (any, error) {
 	segs := splitPath(executor.ToString(args[1]))
 	if len(segs) == 0 {
 		return args[0], nil
+	}
+	if len(segs) > maxPathDepth {
+		return nil, fmt.Errorf("path::delete: path depth %d exceeds maximum %d", len(segs), maxPathDepth)
 	}
 	return deletePath(args[0], segs), nil
 }
@@ -205,7 +214,9 @@ func fnPathFlatten(args []any) (any, error) {
 	if !ok {
 		return out, nil
 	}
-	flattenInto(obj, "", out)
+	if err := flattenInto(obj, "", out, 0); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -213,7 +224,10 @@ func fnPathFlatten(args []any) (any, error) {
 // expanded into numeric segments, because flattening them loses the difference
 // between a list and an object with numeric keys, and callers that want array
 // paths can address them with path::get directly.
-func flattenInto(obj map[string]any, prefix string, out map[string]any) {
+func flattenInto(obj map[string]any, prefix string, out map[string]any, depth int) error {
+	if depth > maxPathDepth {
+		return fmt.Errorf("path::flatten: nesting deeper than %d levels", maxPathDepth)
+	}
 	keys := make([]string, 0, len(obj))
 	for k := range obj {
 		keys = append(keys, k)
@@ -226,9 +240,12 @@ func flattenInto(obj map[string]any, prefix string, out map[string]any) {
 			full = prefix + "." + k
 		}
 		if nested, ok := obj[k].(map[string]any); ok && len(nested) > 0 {
-			flattenInto(nested, full, out)
+			if err := flattenInto(nested, full, out, depth+1); err != nil {
+				return err
+			}
 			continue
 		}
 		out[full] = obj[k]
 	}
+	return nil
 }

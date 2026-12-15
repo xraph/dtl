@@ -84,8 +84,14 @@ func fnFlatMap(args []any) (any, error) {
 		// dropped, so a callback that sometimes returns a bare value still
 		// behaves sensibly.
 		if nested, ok := val.([]any); ok {
+			if len(result)+len(nested) > maxRange {
+				return nil, fmt.Errorf("flat_map: result exceeds maximum %d elements", maxRange)
+			}
 			result = append(result, nested...)
 			continue
+		}
+		if len(result)+1 > maxRange {
+			return nil, fmt.Errorf("flat_map: result exceeds maximum %d elements", maxRange)
 		}
 		result = append(result, val)
 	}
@@ -272,13 +278,20 @@ func resolveIndex(i, length int) int {
 }
 
 func fnConcat(args []any) (any, error) {
-	result := make([]any, 0)
+	total := 0
 	for i, arg := range args {
 		arr, ok := arg.([]any)
 		if !ok {
 			return nil, fmt.Errorf("concat: argument %d must be an array", i+1)
 		}
-		result = append(result, arr...)
+		if len(arr) > maxRange-total {
+			return nil, fmt.Errorf("concat: result exceeds maximum %d elements", maxRange)
+		}
+		total += len(arr)
+	}
+	result := make([]any, 0, total)
+	for _, arg := range args {
+		result = append(result, arg.([]any)...)
 	}
 	return result, nil
 }
@@ -369,17 +382,24 @@ func fnDifference(args []any) (any, error) {
 // ones. A window larger than the array yields nothing rather than one short
 // window, since a partial window would break the size guarantee callers rely
 // on when computing rolling statistics.
+const maxWindowSlots = 10_000_000
+
 func fnWindows(args []any) (any, error) {
 	arr, err := arrayArg("windows", args[0])
 	if err != nil {
 		return nil, err
 	}
-	size := int(executor.ToInt(args[1]))
-	if size <= 0 || size > len(arr) {
+	rawSize := executor.ToInt(args[1])
+	if rawSize <= 0 || rawSize > int64(len(arr)) {
 		return []any{}, nil
 	}
+	size := int(rawSize)
+	numWindows := len(arr) - size + 1
+	if uint64(numWindows)*uint64(size) > maxWindowSlots {
+		return nil, fmt.Errorf("windows: %d windows of size %d exceeds maximum %d element slots", numWindows, size, maxWindowSlots)
+	}
 
-	result := make([]any, 0, len(arr)-size+1)
+	result := make([]any, 0, numWindows)
 	for i := 0; i+size <= len(arr); i++ {
 		window := make([]any, size)
 		copy(window, arr[i:i+size])

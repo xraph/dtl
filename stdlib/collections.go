@@ -235,7 +235,8 @@ func fnTail(args []any) (any, error) {
 	if n <= 0 {
 		return []any{}, nil
 	}
-	return arr[len(arr)-n:], nil
+	start := len(arr) - n
+	return arr[start:len(arr):len(arr)], nil
 }
 
 func fnHead(args []any) (any, error) {
@@ -250,7 +251,7 @@ func fnHead(args []any) (any, error) {
 	if n <= 0 {
 		return []any{}, nil
 	}
-	return arr[:n], nil
+	return arr[:n:n], nil
 }
 
 func fnUnique(args []any) (any, error) {
@@ -288,10 +289,12 @@ func fnRange(args []any) (any, error) {
 	if end <= start {
 		return []any{}, nil
 	}
-	if end-start > maxRange {
-		return nil, fmt.Errorf("range: refusing to build %d elements (limit %d)", end-start, maxRange)
+	// Compute span in uint64 to avoid signed int64 overflow when start < 0 < end.
+	span := uint64(end) - uint64(start)
+	if span > maxRange {
+		return nil, fmt.Errorf("range: refusing to build %d elements (limit %d)", span, maxRange)
 	}
-	out := make([]any, 0, end-start)
+	out := make([]any, 0, int(span))
 	for i := start; i < end; i++ {
 		out = append(out, i)
 	}
@@ -368,7 +371,7 @@ func fnChunk(args []any) (any, error) {
 		if end > len(arr) {
 			end = len(arr)
 		}
-		result = append(result, arr[i:end])
+		result = append(result, arr[i:end:end])
 	}
 	return result, nil
 }
@@ -395,6 +398,9 @@ func fnTopN(args []any) (any, error) {
 		return nil, fmt.Errorf("top_n: first argument must be an array")
 	}
 	n := int(executor.ToInt(args[1]))
+	if n <= 0 {
+		return []any{}, nil
+	}
 	key := ""
 	if len(args) > 2 {
 		key = executor.ToString(args[2])
@@ -419,6 +425,8 @@ func fnTopN(args []any) (any, error) {
 	return sorted[:n], nil
 }
 
+const maxHistogramBins = 10_000
+
 func fnHistogram(args []any) (any, error) {
 	arr, ok := args[0].([]any)
 	if !ok || len(arr) == 0 {
@@ -426,7 +434,11 @@ func fnHistogram(args []any) (any, error) {
 	}
 	bins := 10
 	if len(args) > 1 {
-		bins = int(executor.ToInt(args[1]))
+		rawBins := executor.ToInt(args[1])
+		if rawBins > maxHistogramBins {
+			return nil, fmt.Errorf("histogram: bins %d exceeds maximum %d", rawBins, maxHistogramBins)
+		}
+		bins = int(rawBins)
 		if bins <= 0 {
 			bins = 10
 		}
@@ -745,6 +757,8 @@ func fnReverseArr(args []any) (any, error) {
 	return result, nil
 }
 
+const maxSeqElements = 10_000
+
 func fnSeq(args []any) (any, error) {
 	var start, end, step int64
 	switch len(args) {
@@ -769,21 +783,47 @@ func fnSeq(args []any) (any, error) {
 		return []any{}, nil
 	}
 
-	result := make([]any, 0)
 	if step > 0 {
-		for i := start; i < end; i += step {
-			result = append(result, i)
-			if len(result) > 10000 {
-				break // safety limit
-			}
+		if start >= end {
+			return []any{}, nil
 		}
-	} else {
-		for i := start; i > end; i += step {
-			result = append(result, i)
-			if len(result) > 10000 {
-				break
-			}
+		span := uint64(end) - uint64(start)
+		count := (span + uint64(step) - 1) / uint64(step)
+		if count > maxRange {
+			return nil, fmt.Errorf("seq: refusing to build %d elements (limit %d)", count, maxRange)
 		}
+		if count > maxSeqElements {
+			count = maxSeqElements
+		}
+		result := make([]any, 0, int(count))
+		cur := start
+		for range int(count) {
+			result = append(result, cur)
+			cur += step
+		}
+		return result, nil
+	}
+
+	if start <= end {
+		return []any{}, nil
+	}
+	span := uint64(start) - uint64(end)
+	ustep := uint64(-step)
+	if step == -1<<63 {
+		ustep = 1 << 63
+	}
+	count := (span + ustep - 1) / ustep
+	if count > maxRange {
+		return nil, fmt.Errorf("seq: refusing to build %d elements (limit %d)", count, maxRange)
+	}
+	if count > maxSeqElements {
+		count = maxSeqElements
+	}
+	result := make([]any, 0, int(count))
+	cur := start
+	for range int(count) {
+		result = append(result, cur)
+		cur += step
 	}
 	return result, nil
 }

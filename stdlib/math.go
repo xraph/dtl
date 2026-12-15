@@ -115,10 +115,19 @@ func fnRandom(_ []any) (any, error) {
 }
 
 func fnRandomInt(args []any) (any, error) {
-	min := executor.ToInt(args[0])
-	max := executor.ToInt(args[1])
-	if min >= max {
-		return min, nil
+	minV := executor.ToInt(args[0])
+	maxV := executor.ToInt(args[1])
+	if minV >= maxV {
+		return minV, nil
 	}
-	return min + rand.Int64N(max-min+1), nil //#nosec G404 -- expression-language RNG, not used for security/crypto purposes
+	// Compute inclusive span in uint64 to avoid int64 overflow on wide ranges
+	// such as (0, MaxInt64) or (MinInt64, MaxInt64).
+	diff := uint64(maxV) - uint64(minV)
+	var offset uint64
+	if diff == ^uint64(0) {
+		offset = rand.Uint64() //#nosec G404 -- expression-language RNG, not used for security/crypto purposes
+	} else {
+		offset = rand.Uint64N(diff + 1) //#nosec G404 -- expression-language RNG, not used for security/crypto purposes
+	}
+	return int64(uint64(minV) + offset), nil
 }
