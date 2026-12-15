@@ -155,6 +155,54 @@ func (b *limitedJSONBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+// checkJSONEncodeBudget bounds both nesting depth and serialized byte size
+// before encoding/json buffers the entire output in its internal encodeState.
+func checkJSONEncodeBudget(v any, indent, depth int, budget *int) error {
+	if depth > maxJSONDepth {
+		return fmt.Errorf("nesting deeper than %d levels", maxJSONDepth)
+	}
+	switch val := v.(type) {
+	case nil:
+		*budget -= 4
+	case bool:
+		*budget -= 5
+	case string:
+		*budget -= len(val) + 2
+	case int, int64, float64, json.Number:
+		*budget -= 8
+	case []any:
+		*budget -= 2 + len(val)*(1+indent*(depth+1))
+		if *budget < 0 {
+			return fmt.Errorf("serialized output exceeds maximum %d bytes", executor.MaxStringBytes)
+		}
+		for _, item := range val {
+			if err := checkJSONEncodeBudget(item, indent, depth+1, budget); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		*budget -= 2 + len(val)*(4+indent*(depth+1))
+		if *budget < 0 {
+			return fmt.Errorf("serialized output exceeds maximum %d bytes", executor.MaxStringBytes)
+		}
+		for k, item := range val {
+			*budget -= len(k) + 3
+			if *budget < 0 {
+				return fmt.Errorf("serialized output exceeds maximum %d bytes", executor.MaxStringBytes)
+			}
+			if err := checkJSONEncodeBudget(item, indent, depth+1, budget); err != nil {
+				return err
+			}
+		}
+	default:
+		*budget -= 8
+	}
+	if *budget < 0 {
+		return fmt.Errorf("serialized output exceeds maximum %d bytes", executor.MaxStringBytes)
+	}
+	return nil
+}
+
 func fnJSONStringify(args []any) (any, error) {
 	indent := 0
 	if len(args) > 1 {
@@ -165,6 +213,11 @@ func fnJSONStringify(args []any) (any, error) {
 		if rawIndent > 0 {
 			indent = int(rawIndent)
 		}
+	}
+
+	budget := executor.MaxStringBytes
+	if err := checkJSONEncodeBudget(args[0], indent, 0, &budget); err != nil {
+		return nil, fmt.Errorf("json::stringify: %w", err)
 	}
 
 	lb := limitedJSONBuffer{limit: executor.MaxStringBytes}

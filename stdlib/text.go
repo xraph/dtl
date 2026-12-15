@@ -301,7 +301,7 @@ func fnPadLeft(args []any) (any, error) {
 	}
 	sRunes := []rune(s)
 	if len(sRunes) >= length {
-		return s, nil
+		return string(sRunes[len(sRunes)-length:]), nil
 	}
 	needed := length - len(sRunes)
 	padRunes := []rune(pad)
@@ -346,7 +346,7 @@ func fnPadRight(args []any) (any, error) {
 	}
 	sRunes := []rune(s)
 	if len(sRunes) >= length {
-		return s, nil
+		return string(sRunes[:length]), nil
 	}
 	padRunes := []rune(pad)
 	out := make([]rune, 0, length)
