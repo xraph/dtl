@@ -1,3 +1,13 @@
+## [1.5.9](https://github.com/xraph/dtl/compare/v1.5.8...v1.5.9) (2026-12-15)
+
+### Bug Fixes
+
+* **executor:** treat every Go integer and float width as a number ([fa9b22b](https://github.com/xraph/dtl/commit/fa9b22ba827baa74edf77d49dc620adf245e1814))
+
+### Documentation
+
+* **changelog:** add the 1.5.8 entry [skip ci] ([0a77916](https://github.com/xraph/dtl/commit/0a77916525de13236131107eb4fdb640a04c4a9f))
+
 ## [1.5.8](https://github.com/xraph/dtl/compare/v1.5.7...v1.5.8) (2026-12-07)
 
 ### Features
