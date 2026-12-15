@@ -25,7 +25,7 @@ func registerCore(m map[string]*executor.BuiltinFunc) {
 	register(m, "to_string", 1, 1, fnToString,
 		"to_string(x) -> string -- String representation of any value")
 	register(m, "abs", 1, 1, fnAbs,
-		"abs(x) -> float -- Absolute value")
+		"abs(x) -> number -- Absolute value; an int stays an int")
 	register(m, "round", 1, 2, fnRound,
 		"round(x, decimals?) -> float -- Rounds to the given number of decimal places (default 0)")
 	register(m, "ceil", 1, 1, fnCeil,
@@ -161,9 +161,15 @@ func fnToString(args []any) (any, error) {
 	return executor.ToString(args[0]), nil
 }
 
+// fnAbs keeps an integer an integer, so abs(-12) prints as 12 rather than
+// 12.0. math.MinInt64 has no int64 absolute value, so that one value goes
+// through float rather than wrapping back to itself.
 func fnAbs(args []any) (any, error) {
-	v := executor.ToFloat(args[0])
-	return math.Abs(v), nil
+	v, _ := executor.NormalizeNumber(args[0])
+	if i, ok := v.(int64); ok && i != math.MinInt64 {
+		return absInt(i), nil
+	}
+	return math.Abs(executor.ToFloat(v)), nil
 }
 
 func fnRound(args []any) (any, error) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -799,6 +800,7 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 		if bf.MaxArgs >= 0 && len(args) > bf.MaxArgs {
 			return nil, fmt.Errorf("%s: expected at most %d arguments, got %d", name, bf.MaxArgs, len(args))
 		}
+		normalizeArgs(args)
 		if bf.CtxFn != nil {
 			return bf.CtxFn(ec.ctx, args)
 		}
@@ -813,6 +815,15 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 	}
 
 	return nil, fmt.Errorf("function %q is not defined", name)
+}
+
+// normalizeArgs rewrites numeric arguments to int64 or float64 in place, so a
+// builtin's own type switch sees an int32 column value as the int it is. The
+// slice is built fresh for each call, so nothing outside the call sees it.
+func normalizeArgs(args []any) {
+	for i, a := range args {
+		args[i], _ = NormalizeNumber(a)
+	}
 }
 
 // resolveViaUses looks name up against every namespace the function declared
@@ -835,6 +846,7 @@ func (ex *Executor) resolveViaUses(ec *evalCtx, name string, args []any) (any, e
 		nsStr := toString(ns)
 		for _, qualified := range []string{"app:" + nsStr + "::" + name, nsStr + "::" + name} {
 			if bf, found := ex.lookupBuiltin(qualified); found {
+				normalizeArgs(args)
 				if bf.CtxFn != nil {
 					v, err := bf.CtxFn(ec.ctx, args)
 					return v, err, true
@@ -1228,17 +1240,11 @@ func validateFieldType(path string, val any, tn ast.TypeNode) error {
 			return fmt.Errorf("%s: expected string, got %T", path, val)
 		}
 	case "int":
-		switch val.(type) {
-		case int64, int, float64:
-			// accept numeric types
-		default:
+		if _, ok := NormalizeNumber(val); !ok {
 			return fmt.Errorf("%s: expected int, got %T", path, val)
 		}
 	case "float", "number":
-		switch val.(type) {
-		case float64, int64, int:
-			// accept numeric types
-		default:
+		if _, ok := NormalizeNumber(val); !ok {
 			return fmt.Errorf("%s: expected float, got %T", path, val)
 		}
 	case "bool":
@@ -1286,43 +1292,94 @@ func CallLambda(ctx context.Context, val any, args []any, start time.Time, depth
 	return lc.Call(ctx, args, start, depth)
 }
 
-func toFloat(v any) float64 {
+// NormalizeNumber maps any Go numeric value onto the two numeric types DTL
+// works in: int64 for integers and float64 for floats. The bool reports
+// whether v was numeric at all; anything else comes back unchanged.
+//
+// Hosts hand DTL whatever their drivers produce. A Postgres int4 column
+// arrives as int32 and a float4 as float32, and before this every helper that
+// switched on int64 and float64 alone either refused to compare them or read
+// them as 0. Every numeric switch in the executor goes through here so a new
+// helper cannot quietly forget a width.
+func NormalizeNumber(v any) (any, bool) {
 	switch n := v.(type) {
-	case float64:
-		return n
 	case int64:
-		return float64(n)
+		return n, true
+	case float64:
+		return n, true
 	case int:
-		return float64(n)
-	case bool:
-		if n {
-			return 1
+		return int64(n), true
+	case int8:
+		return int64(n), true
+	case int16:
+		return int64(n), true
+	case int32:
+		return int64(n), true
+	case uint8:
+		return int64(n), true
+	case uint16:
+		return int64(n), true
+	case uint32:
+		return int64(n), true
+	case uint:
+		return uintToNumber(uint64(n)), true
+	case uint64:
+		return uintToNumber(n), true
+	case float32:
+		// float64(n) would widen the binary value, so a real holding 0.1 would
+		// print as 0.10000000149011612. Going through the shortest decimal
+		// that round-trips the float32 keeps the value the database showed.
+		f, err := strconv.ParseFloat(strconv.FormatFloat(float64(n), 'g', -1, 32), 64)
+		if err != nil {
+			return float64(n), true
 		}
-		return 0
+		return f, true
 	default:
-		return 0
+		return v, false
 	}
 }
 
-func toInt(v any) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case int:
-		return int64(n)
-	case float64:
-		return int64(n)
-	case bool:
-		if n {
+// uintToNumber keeps an unsigned value an integer while it fits in int64 and
+// falls back to float64 past that, which loses precision rather than wrapping
+// to a negative number.
+func uintToNumber(n uint64) any {
+	if n > math.MaxInt64 {
+		return float64(n)
+	}
+	return int64(n)
+}
+
+func toFloat(v any) float64 {
+	if b, ok := v.(bool); ok {
+		if b {
 			return 1
 		}
 		return 0
+	}
+	f, _ := asNumeric(v)
+	return f
+}
+
+func toInt(v any) int64 {
+	if b, ok := v.(bool); ok {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	num, _ := NormalizeNumber(v)
+	switch n := num.(type) {
+	case int64:
+		return n
+	case float64:
+		return int64(n)
 	default:
 		return 0
 	}
 }
 
 func toBool(v any) bool {
+	v, _ = NormalizeNumber(v)
 	switch b := v.(type) {
 	case bool:
 		return b
@@ -1345,6 +1402,7 @@ func toString(v any) string {
 	if v == nil {
 		return ""
 	}
+	v, _ = NormalizeNumber(v)
 	switch s := v.(type) {
 	case string:
 		return s
@@ -1418,6 +1476,7 @@ func evalArith(op string, left, right any) (any, error) {
 }
 
 func negateValue(v any) (any, error) {
+	v, _ = NormalizeNumber(v)
 	switch n := v.(type) {
 	case int64:
 		return -n, nil
@@ -1547,10 +1606,13 @@ const (
 )
 
 func orderRank(v any) int {
+	if _, ok := NormalizeNumber(v); ok {
+		return rankNumber
+	}
 	switch v.(type) {
 	case nil:
 		return rankNull
-	case int64, int, float64, bool:
+	case bool:
 		return rankNumber
 	case string:
 		return rankString
@@ -1562,24 +1624,18 @@ func orderRank(v any) int {
 }
 
 func asInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int64:
-		return n, true
-	case int:
-		return int64(n), true
-	default:
-		return 0, false
-	}
+	n, _ := NormalizeNumber(v)
+	i, ok := n.(int64)
+	return i, ok
 }
 
 func asNumeric(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
+	num, _ := NormalizeNumber(v)
+	switch n := num.(type) {
 	case int64:
 		return float64(n), true
-	case int:
-		return float64(n), true
+	case float64:
+		return n, true
 	default:
 		return 0, false
 	}
