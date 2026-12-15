@@ -255,7 +255,10 @@ type Lexer struct {
 	indentStack []int // stack of indentation levels
 	atLineStart bool  // true when we're at the beginning of a line
 	braceDepth  int   // track { } for string interpolation
+	interpDepth int   // bounds nested string interpolations
 }
+
+const maxInterpDepth = 64
 
 // Tokenize converts DTL source into a token slice.
 func Tokenize(src string) ([]Token, []LexError) {
@@ -519,6 +522,13 @@ func (l *Lexer) quantifierLen() int {
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
 
 func (l *Lexer) scanInterpolation() {
+	l.interpDepth++
+	defer func() { l.interpDepth-- }()
+	if l.interpDepth > maxInterpDepth {
+		l.addError("maximum string interpolation nesting depth exceeded")
+		l.pos = len(l.src)
+		return
+	}
 	depth := 1
 	for !l.atEnd() && depth > 0 {
 		ch := l.peek()

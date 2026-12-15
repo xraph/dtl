@@ -29,7 +29,10 @@ type Parser struct {
 	// parsePrimary, so `when FOO => x` would otherwise read FOO's trailing
 	// arrow as a lambda and swallow the arm's result as its body.
 	inPattern bool
+	depth     int
 }
+
+const maxParseDepth = 256
 
 // Parse tokenizes source and parses a function definition.
 func Parse(source string) (*ast.FnAST, []ParseError) {
@@ -299,6 +302,13 @@ func (p *Parser) parseParam() ast.ParamNode {
 }
 
 func (p *Parser) parseType() ast.TypeNode {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxParseDepth {
+		p.addError("maximum type nesting depth exceeded")
+		p.advance()
+		return ast.TypeNode{}
+	}
 	// Record type: record { name: string, age: int }
 	if p.current.Type == lexer.TokenRecord {
 		return p.parseRecordType()
@@ -469,6 +479,13 @@ func (p *Parser) parseReturnStmt() *ast.ReturnStmt {
 // --- Expression Parsing (Pratt-style precedence climbing) ---
 
 func (p *Parser) parseExpr() ast.ExprNode {
+	p.depth++
+	defer func() { p.depth-- }()
+	if p.depth > maxParseDepth {
+		p.addError("maximum expression nesting depth exceeded")
+		p.advance()
+		return &ast.LiteralExpr{Pos: p.current.Pos, Value: nil, Type: "null"}
+	}
 	return p.parsePipe()
 }
 
@@ -644,6 +661,15 @@ func (p *Parser) parseMultiply() ast.ExprNode {
 
 // Unary: -x, !x
 func (p *Parser) parseUnary() ast.ExprNode {
+	if p.current.Type == lexer.TokenMinus || p.current.Type == lexer.TokenBang {
+		p.depth++
+		defer func() { p.depth-- }()
+		if p.depth > maxParseDepth {
+			p.addError("maximum expression nesting depth exceeded")
+			p.advance()
+			return &ast.LiteralExpr{Pos: p.current.Pos, Value: nil, Type: "null"}
+		}
+	}
 	if p.current.Type == lexer.TokenMinus {
 		op := p.advance()
 		operand := p.parseUnary()

@@ -6,6 +6,9 @@ import (
 )
 
 func extractWordPrefix(source string, position int) string {
+	if position < 0 {
+		position = 0
+	}
 	if position > len(source) {
 		position = len(source)
 	}
@@ -26,6 +29,9 @@ func extractWordPrefix(source string, position int) string {
 }
 
 func extractWordAtPosition(source string, position int) string {
+	if position < 0 {
+		position = 0
+	}
 	if position > len(source) {
 		position = len(source)
 	}
@@ -88,6 +94,9 @@ func globalObjectDoc(source string, position int, word string) string {
 
 // expandDottedPath extracts the full dotted path around the cursor position.
 func expandDottedPath(source string, position int) string {
+	if position < 0 {
+		position = 0
+	}
 	if position > len(source) {
 		position = len(source)
 	}

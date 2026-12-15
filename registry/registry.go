@@ -41,14 +41,14 @@ type Config struct {
 	MaxCallDepth int
 }
 
-// resolveMaxDepth maps Config.MaxCallDepth onto the executor's limit, whose
-// own convention is that zero means unbounded.
+// resolveMaxDepth maps Config.MaxCallDepth onto the executor's limit, where
+// zero selects DefaultMaxDepth and a negative value explicitly opts out.
 func resolveMaxDepth(configured int) int {
 	switch {
 	case configured == 0:
 		return DefaultMaxCallDepth
 	case configured < 0:
-		return 0 // explicit opt-out: executor treats 0 as no limit
+		return -1 // explicit opt-out: executor treats < 0 as unbounded
 	default:
 		return configured
 	}
@@ -334,20 +334,24 @@ func (r *Registry) ExecuteInline(ctx context.Context, source string, args map[st
 	return res, nil
 }
 
-// injectGlobalVars adds the "global" object to args if present in context.
+// injectGlobalVars returns an argument map carrying the "global" object from
+// ctx without mutating the caller's map.
 func (r *Registry) injectGlobalVars(ctx context.Context, args map[string]any) map[string]any {
 	gv := stdlib.GlobalVarsFrom(ctx)
 	if gv == nil {
 		return args
 	}
-	if args == nil {
-		args = make(map[string]any)
+	if args != nil {
+		if _, exists := args["global"]; exists {
+			return args
+		}
 	}
-	// Don't overwrite if caller explicitly provided "global"
-	if _, exists := args["global"]; !exists {
-		args["global"] = gv
+	cloned := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		cloned[k] = v
 	}
-	return args
+	cloned["global"] = gv
+	return cloned
 }
 
 // --- Validation ---

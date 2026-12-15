@@ -70,6 +70,11 @@ func (c *Compiler) Compile(fnAST *ast.FnAST) *CompileResult {
 		typeDefs: typeDefs,
 	}
 
+	// Ambient global object (global.env, global.secrets) is available in every
+	// function without declaring a `global` parameter. A parameter named
+	// `global` still overrides it cleanly below.
+	ctx.scope.defineTyped("global", "object")
+
 	// Register parameters in scope with their declared types
 	for _, param := range fnAST.Params {
 		ctx.scope.defineTyped(param.Name, ctx.normalizeParamType(param.Type))
@@ -99,8 +104,11 @@ type compileCtx struct {
 	// Order matters and so does position: the executor builds its namespace
 	// list as statements execute, so a call placed above its `use` does not
 	// resolve there either.
-	uses []string
+	uses  []string
+	depth int
 }
+
+const maxASTDepth = 256
 
 func (ctx *compileCtx) addError(pos ast.Position, code, message string) {
 	ctx.result.Errors = append(ctx.result.Errors, CompileError{
@@ -232,6 +240,12 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 	if expr == nil {
 		return
 	}
+	ctx.depth++
+	defer func() { ctx.depth-- }()
+	if ctx.depth > maxASTDepth {
+		ctx.addError(expr.ExprPos(), "max_depth", "maximum expression nesting depth exceeded")
+		return
+	}
 
 	switch e := expr.(type) {
 	case *ast.LiteralExpr:
@@ -306,7 +320,8 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 			// resolveFn has nothing else to resolve a bare cross-pack callee
 			// against, so dropping them rejects inside a lambda exactly what
 			// compiles one line higher up.
-			uses: ctx.uses,
+			uses:  ctx.uses,
+			depth: ctx.depth,
 		}
 		childCtx.checkExpr(e.Body)
 
@@ -364,7 +379,8 @@ func (ctx *compileCtx) checkExpr(expr ast.ExprNode) {
 			// resolveFn has nothing else to resolve a bare cross-pack callee
 			// against, so dropping them rejects inside a lambda exactly what
 			// compiles one line higher up.
-			uses: ctx.uses,
+			uses:  ctx.uses,
+			depth: ctx.depth,
 		}
 		childCtx.checkExpr(e.Body)
 

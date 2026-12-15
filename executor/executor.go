@@ -8,6 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xraph/dtl/ast"
@@ -18,7 +20,15 @@ import (
 var (
 	ErrTimeout  = errors.New("execution timeout exceeded")
 	ErrMaxDepth = errors.New("maximum call depth exceeded")
+	ErrMaxSteps = errors.New("maximum execution steps exceeded")
 	ErrDivZero  = errors.New("division by zero")
+)
+
+// Execution safety defaults and caps.
+const (
+	DefaultMaxDepth = 1000
+	MaxDebugEntries = 1000
+	MaxStringBytes  = 16 << 20 // 16 MiB per string value
 )
 
 // BuiltinFunc is a Go-implemented function callable from DTL.
@@ -79,27 +89,29 @@ func NewDebugContext(ctx context.Context) (context.Context, *[]DebugEntry) {
 // The context lookup is the fallback for callers still using NewDebugContext.
 func (ec *evalCtx) appendDebug(entry DebugEntry) {
 	if ec.debug != nil {
-		*ec.debug = append(*ec.debug, entry)
+		if len(*ec.debug) < MaxDebugEntries {
+			*ec.debug = append(*ec.debug, entry)
+		}
 		return
 	}
 	if buf, ok := ec.ctx.Value(debugBufferKey{}).(*[]DebugEntry); ok {
-		*buf = append(*buf, entry)
+		if len(*buf) < MaxDebugEntries {
+			*buf = append(*buf, entry)
+		}
 	}
 }
 
 // ExecConfig holds execution limits.
-//
-// Both fields use zero to mean "unbounded", which is the right primitive at
-// this layer but the wrong default for a host: unbounded depth ends in
-// `fatal error: stack overflow`, which no recover() can catch. Callers that
-// build an Executor directly own that choice. Anything constructed through
-// registry.New gets registry.DefaultMaxCallDepth instead.
 type ExecConfig struct {
 	// Timeout bounds wall-clock time per execution. Zero means unbounded.
 	Timeout time.Duration
 
-	// MaxDepth bounds nested user-function calls. Zero means unbounded.
+	// MaxDepth bounds nested user-function and closure calls.
+	// Zero selects DefaultMaxDepth (1000); a negative value disables the limit.
 	MaxDepth int
+
+	// MaxSteps bounds total AST evaluation steps per execution. Zero means unbounded.
+	MaxSteps int64
 }
 
 // Executor evaluates compiled DTL AST nodes via tree-walking.
@@ -125,6 +137,11 @@ type Executor struct {
 func New(builtins map[string]*BuiltinFunc, lookup FunctionLookup, config ExecConfig) *Executor {
 	if builtins == nil {
 		builtins = make(map[string]*BuiltinFunc)
+	}
+	if config.MaxDepth == 0 {
+		config.MaxDepth = DefaultMaxDepth
+	} else if config.MaxDepth < 0 {
+		config.MaxDepth = 0
 	}
 	return &Executor{builtins: builtins, lookup: lookup, config: config}
 }
@@ -186,7 +203,19 @@ func (ex *Executor) ExecuteInto(ctx context.Context, fn *CompiledFunction, args 
 		env:   env,
 		depth: 0,
 		start: time.Now(),
+		steps: &env.rootSteps,
 		debug: logs,
+	}
+
+	// Seed ambient global object so functions can read global.env / global.secrets
+	// without declaring `global` as an explicit parameter.
+	if gv, ok := args["global"]; ok {
+		env.set("global", gv)
+	} else {
+		env.set("global", map[string]any{
+			"env":     map[string]any{},
+			"secrets": map[string]any{},
+		})
 	}
 
 	// Bind parameters from args map, applying defaults and validating record types.
@@ -222,7 +251,7 @@ func (ex *Executor) ExecuteExpr(ctx context.Context, expr ast.ExprNode, vars map
 	for k, v := range vars {
 		env.set(k, v)
 	}
-	ec := &evalCtx{ctx: ctx, env: env, depth: 0, start: time.Now()}
+	ec := &evalCtx{ctx: ctx, env: env, depth: 0, start: time.Now(), steps: &env.rootSteps}
 	return ex.evalExpr(ec, expr)
 }
 
@@ -254,6 +283,10 @@ type env struct {
 	// per-iteration scope. Anything that outlives one iteration must snapshot
 	// it rather than keep the pointer; see snapshot and evalLambda.
 	reusable bool
+
+	// rootSteps holds the shared execution step counter on a root scope so
+	// step metering adds zero extra heap allocations per execution.
+	rootSteps int64
 }
 
 func newEnv(parent *env) *env {
@@ -361,6 +394,7 @@ type evalCtx struct {
 	env   *env
 	depth int
 	start time.Time
+	steps *int64
 
 	// debug points at the root execution's entry slice, shared by every nested
 	// scope. Nil when no sink was requested; the slice itself stays nil until a
@@ -369,14 +403,26 @@ type evalCtx struct {
 }
 
 func (ec *evalCtx) checkLimits(ex *Executor) error {
-	if ex.config.Timeout > 0 && time.Since(ec.start) > ex.config.Timeout {
-		return ErrTimeout
+	var step int64
+	if ec.steps != nil {
+		*ec.steps++
+		step = *ec.steps
+		if ex.config.MaxSteps > 0 && step > ex.config.MaxSteps {
+			return ErrMaxSteps
+		}
 	}
 	if ex.config.MaxDepth > 0 && ec.depth > ex.config.MaxDepth {
 		return ErrMaxDepth
 	}
-	if err := ec.ctx.Err(); err != nil {
-		return err
+	if step <= 1 || (step&255) == 0 {
+		if ex.config.Timeout > 0 && time.Since(ec.start) > ex.config.Timeout {
+			return ErrTimeout
+		}
+		if ec.ctx != nil {
+			if err := ec.ctx.Err(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -552,7 +598,11 @@ func (ex *Executor) evalBinary(ec *evalCtx, e *ast.BinaryExpr) (any, error) {
 
 	// String concatenation (explicit ++ operator)
 	if e.Op == "++" {
-		return toString(left) + toString(right), nil
+		ls, rs := toString(left), toString(right)
+		if len(ls)+len(rs) > MaxStringBytes {
+			return nil, fmt.Errorf("string length %d exceeds maximum %d bytes", len(ls)+len(rs), MaxStringBytes)
+		}
+		return ls + rs, nil
 	}
 
 	// The + operator also concatenates when either operand is a string.
@@ -561,7 +611,11 @@ func (ex *Executor) evalBinary(ec *evalCtx, e *ast.BinaryExpr) (any, error) {
 		_, lStr := left.(string)
 		_, rStr := right.(string)
 		if lStr || rStr {
-			return toString(left) + toString(right), nil
+			ls, rs := toString(left), toString(right)
+			if len(ls)+len(rs) > MaxStringBytes {
+				return nil, fmt.Errorf("string length %d exceeds maximum %d bytes", len(ls)+len(rs), MaxStringBytes)
+			}
+			return ls + rs, nil
 		}
 	}
 
@@ -794,17 +848,7 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 
 	// Check built-ins first
 	if bf, ok := ex.lookupBuiltin(name); ok {
-		if bf.MinArgs >= 0 && len(args) < bf.MinArgs {
-			return nil, fmt.Errorf("%s: expected at least %d arguments, got %d", name, bf.MinArgs, len(args))
-		}
-		if bf.MaxArgs >= 0 && len(args) > bf.MaxArgs {
-			return nil, fmt.Errorf("%s: expected at most %d arguments, got %d", name, bf.MaxArgs, len(args))
-		}
-		normalizeArgs(args)
-		if bf.CtxFn != nil {
-			return bf.CtxFn(ec.ctx, args)
-		}
-		return bf.Fn(args)
+		return invokeBuiltin(ec, name, bf, args)
 	}
 
 	// Check user-defined functions
@@ -815,6 +859,20 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 	}
 
 	return nil, fmt.Errorf("function %q is not defined", name)
+}
+
+func invokeBuiltin(ec *evalCtx, name string, bf *BuiltinFunc, args []any) (any, error) {
+	if bf.MinArgs >= 0 && len(args) < bf.MinArgs {
+		return nil, fmt.Errorf("%s: expected at least %d arguments, got %d", name, bf.MinArgs, len(args))
+	}
+	if bf.MaxArgs >= 0 && len(args) > bf.MaxArgs {
+		return nil, fmt.Errorf("%s: expected at most %d arguments, got %d", name, bf.MaxArgs, len(args))
+	}
+	normalizeArgs(args)
+	if bf.CtxFn != nil {
+		return bf.CtxFn(ec.ctx, args)
+	}
+	return bf.Fn(args)
 }
 
 // normalizeArgs rewrites numeric arguments to int64 or float64 in place, so a
@@ -846,12 +904,7 @@ func (ex *Executor) resolveViaUses(ec *evalCtx, name string, args []any) (any, e
 		nsStr := toString(ns)
 		for _, qualified := range []string{"app:" + nsStr + "::" + name, nsStr + "::" + name} {
 			if bf, found := ex.lookupBuiltin(qualified); found {
-				normalizeArgs(args)
-				if bf.CtxFn != nil {
-					v, err := bf.CtxFn(ec.ctx, args)
-					return v, err, true
-				}
-				v, err := bf.Fn(args)
+				v, err := invokeBuiltin(ec, qualified, bf, args)
 				return v, err, true
 			}
 			if ex.lookup != nil {
@@ -875,11 +928,21 @@ func (ex *Executor) callUserFunction(ec *evalCtx, fn *CompiledFunction, args []a
 		env:   newEnv(nil), // user functions get a clean scope
 		depth: ec.depth + 1,
 		start: ec.start,
+		steps: ec.steps,
 		debug: ec.debug, // a callee's debug() output belongs to the same run
 	}
 
 	if err := childEc.checkLimits(ex); err != nil {
 		return nil, err
+	}
+	// Check timeout/cancellation explicitly on every user-function transition.
+	if ex.config.Timeout > 0 && time.Since(childEc.start) > ex.config.Timeout {
+		return nil, ErrTimeout
+	}
+	if childEc.ctx != nil {
+		if err := childEc.ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Bind positional args to parameters
@@ -912,6 +975,7 @@ func (ex *Executor) evalLambda(ec *evalCtx, e *ast.LambdaExpr) (any, error) {
 		debug: ec.debug,
 		depth: ec.depth,
 		start: ec.start,
+		steps: ec.steps,
 		ctx:   ec.ctx,
 	}, nil
 }
@@ -924,31 +988,23 @@ type lambdaClosure struct {
 	executor *Executor
 	debug    *[]DebugEntry
 
-	// depth and start are the execution limits in force where this lambda was
-	// written, carried on the closure because the callers that invoke it
-	// cannot supply them: stdlib's higher-order functions are plain
-	// func(args []any) with no access to the running evalCtx, so they passed
-	// time.Now() and 0 — restarting the deadline and resetting the depth
-	// counter on every element. Recursion routed through map or filter
-	// therefore ran unbounded and crashed the process, and a timeout could
-	// never fire inside a collection.
+	// depth, start, and steps are the execution limits in force where this
+	// lambda was written, carried on the closure because stdlib's higher-order
+	// functions do not have access to evalCtx.
 	depth int
 	start time.Time
+	steps *int64
 
-	// ctx is the context the lambda was written in, carried for the same
-	// reason: stdlib's higher-order functions call it with
-	// context.Background(), having none of their own. A host builtin the
-	// lambda calls, such as a query reading the host's services from its
-	// context, then found nothing and failed inside map and filter.
+	// ctx is the lexical context in force where the lambda was defined.
+	// A lambda always runs with its definition-site capability authority and
+	// context values so passing a closure across a privilege boundary cannot
+	// escalate or hijack the caller's grants.
 	ctx context.Context
 
-	// scratch is this closure's argument scope, reused across calls. filter,
-	// map and reduce invoke the same closure once per element, and allocating
-	// a scope each time made newEnv 87% of the collection workload's
-	// allocations. inCall guards against reentrancy — a lambda whose body
-	// reaches this same closure again must not rebind the scope it is using.
+	// scratch is this closure's argument scope, reused across sequential calls.
+	// inCall guards against reentrancy and concurrent reuse.
 	scratch *env
-	inCall  bool
+	inCall  atomic.Bool
 }
 
 // Call invokes a lambda closure with the given arguments.
@@ -968,8 +1024,7 @@ func (lc *lambdaClosure) call(ctx context.Context, args []any, depth int) (any, 
 	// that reaches its own closure again; that case falls back to a fresh
 	// scope rather than corrupting the outer one.
 	var childEnv *env
-	reused := !lc.inCall
-	if reused {
+	if lc.inCall.CompareAndSwap(false, true) {
 		if lc.scratch == nil {
 			lc.scratch = newEnv(lc.env)
 			lc.scratch.reusable = true
@@ -977,8 +1032,7 @@ func (lc *lambdaClosure) call(ctx context.Context, args []any, depth int) (any, 
 			lc.scratch.reset(lc.env)
 		}
 		childEnv = lc.scratch
-		lc.inCall = true
-		defer func() { lc.inCall = false }()
+		defer lc.inCall.Store(false)
 	} else {
 		childEnv = newEnv(lc.env)
 		childEnv.reusable = true // a nested closure must still snapshot it
@@ -989,20 +1043,86 @@ func (lc *lambdaClosure) call(ctx context.Context, args []any, depth int) (any, 
 			childEnv.set(name, args[i])
 		}
 	}
-	ec := &evalCtx{ctx: lc.callContext(ctx), env: childEnv, depth: depth + 1, start: lc.start, debug: lc.debug}
+	ec := &evalCtx{ctx: lc.callContext(ctx), env: childEnv, depth: depth + 1, start: lc.start, steps: lc.steps, debug: lc.debug}
 	if err := ec.checkLimits(lc.executor); err != nil {
 		return nil, err
 	}
 	return lc.executor.evalExpr(ec, lc.body)
 }
 
-// callContext is the context a call runs in: the caller's when it has one
-// of its own, else the one the lambda was written in.
+// callContext preserves the closure's lexical definition-site values and
+// capability authority while still observing cancellation/deadlines from an
+// active caller context.
 func (lc *lambdaClosure) callContext(ctx context.Context) context.Context {
-	if lc.ctx != nil && (ctx == nil || ctx == context.Background() || ctx == context.TODO()) {
+	if lc.ctx == nil {
+		if ctx == nil {
+			return context.Background()
+		}
+		return ctx
+	}
+	if ctx == nil || ctx == lc.ctx || ctx == context.Background() || ctx == context.TODO() {
 		return lc.ctx
 	}
-	return ctx
+	return &lexicalCallCtx{lexical: lc.ctx, caller: ctx}
+}
+
+type lexicalCallCtx struct {
+	lexical context.Context
+	caller  context.Context
+	once    sync.Once
+	done    chan struct{}
+}
+
+func (c *lexicalCallCtx) Value(key any) any {
+	return c.lexical.Value(key)
+}
+
+func (c *lexicalCallCtx) Err() error {
+	if err := c.lexical.Err(); err != nil {
+		return err
+	}
+	return c.caller.Err()
+}
+
+func (c *lexicalCallCtx) Deadline() (time.Time, bool) {
+	ld, lok := c.lexical.Deadline()
+	cd, cok := c.caller.Deadline()
+	switch {
+	case lok && cok:
+		if cd.Before(ld) {
+			return cd, true
+		}
+		return ld, true
+	case lok:
+		return ld, true
+	case cok:
+		return cd, true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func (c *lexicalCallCtx) Done() <-chan struct{} {
+	ld := c.lexical.Done()
+	cd := c.caller.Done()
+	switch {
+	case cd == nil || cd == ld:
+		return ld
+	case ld == nil:
+		return cd
+	default:
+		c.once.Do(func() {
+			c.done = make(chan struct{})
+			go func() {
+				select {
+				case <-ld:
+				case <-cd:
+				}
+				close(c.done)
+			}()
+		})
+		return c.done
+	}
 }
 
 func (ex *Executor) evalObject(ec *evalCtx, e *ast.ObjectExpr) (any, error) {
@@ -1073,9 +1193,30 @@ func (ex *Executor) evalFieldAccess(ec *evalCtx, e *ast.FieldAccessExpr) (any, e
 	return nil, fmt.Errorf("cannot access field %q on %T", e.Field, obj)
 }
 
+// nonCatchableError may be implemented by host quota or control errors that DTL
+// `try` expressions must never swallow.
+type nonCatchableError interface {
+	NonCatchable() bool
+}
+
+func isNonCatchable(err error) bool {
+	if errors.Is(err, ErrTimeout) ||
+		errors.Is(err, ErrMaxDepth) ||
+		errors.Is(err, ErrMaxSteps) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var nc nonCatchableError
+	return errors.As(err, &nc) && nc.NonCatchable()
+}
+
 func (ex *Executor) evalTry(ec *evalCtx, e *ast.TryExpr) (any, error) {
 	val, err := ex.evalExpr(ec, e.Expr)
 	if err != nil {
+		if isNonCatchable(err) {
+			return nil, err
+		}
 		if e.Default != nil {
 			return ex.evalExpr(ec, e.Default)
 		}
@@ -1102,7 +1243,11 @@ func (ex *Executor) evalInterpolatedString(ec *evalCtx, e *ast.InterpolatedStrin
 		if err != nil {
 			return nil, err
 		}
-		sb.WriteString(toString(val))
+		s := toString(val)
+		if sb.Len()+len(s) > MaxStringBytes {
+			return nil, fmt.Errorf("string length %d exceeds maximum %d bytes", sb.Len()+len(s), MaxStringBytes)
+		}
+		sb.WriteString(s)
 	}
 	return sb.String(), nil
 }
@@ -1133,7 +1278,7 @@ func (ex *Executor) evalFor(ec *evalCtx, e *ast.ForExpr) (any, error) {
 		if e.Index != "" {
 			childEnv.set(e.Index, int64(i))
 		}
-		childEc := &evalCtx{ctx: ec.ctx, env: childEnv, depth: ec.depth, start: ec.start, debug: ec.debug}
+		childEc := &evalCtx{ctx: ec.ctx, env: childEnv, depth: ec.depth, start: ec.start, steps: ec.steps, debug: ec.debug}
 		val, err := ex.evalExpr(childEc, e.Body)
 		if err != nil {
 			return nil, err

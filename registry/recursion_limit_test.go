@@ -70,7 +70,7 @@ func TestResolveMaxDepth(t *testing.T) {
 	}{
 		{0, DefaultMaxCallDepth, "zero selects the safe default"},
 		{42, 42, "a positive value is used verbatim"},
-		{-1, 0, "negative is an explicit opt-out, mapped to the executor's unbounded sentinel"},
+		{-1, -1, "negative is an explicit opt-out, mapped to the executor's unbounded sentinel"},
 	}
 	for _, c := range cases {
 		if got := resolveMaxDepth(c.configured); got != c.want {
